@@ -93,6 +93,7 @@ struct StoreConfig {
   std::string shard[kLayers];         // KitShard: engram-l1-r{rank}of4.bin, engram-l14-r{rank}of4.bin
   std::string checkpoint;             // Checkpoint: the checkpoint directory
   size_t cache_bytes = size_t(4) << 30;  // hot-row cache; 0 disables it
+  bool prefault_cache = false;           // commit the whole cache at startup instead of on first read
   int queue_depth = 128;              // reads in flight
   int spin_us = 1000000;              // the worker busy-polls this long after its last work before it
                                       // sleeps (-1: never sleeps); waking a sleeping worker costs the
@@ -106,6 +107,12 @@ struct StoreConfig {
                                       // a completion once 8 are pending or after 200 us). The engine takes
                                       // it from the fleet file's RANK<r>_ENGRAM_READ_BATCH
   int cpu = -1;                       // pin the worker to this CPU (best: an otherwise idle X925 core)
+  std::vector<int> iowq_avoid;        // with cpu >= 0: CPUs the ring's io-wq workers must not run on (the
+                                      // engine's other pinned threads); the workers get every other online
+                                      // CPU. A read the kernel cannot issue inline (every read on a
+                                      // filesystem without IOCB_NOWAIT, ZFS among them) runs on such a
+                                      // worker, and the workers inherit the submitter's affinity: left
+                                      // alone, every one of them shares cfg.cpu with the spinning worker
 };
 
 // One Engram layer's rows for n_pos positions. The store fills the records it owns, packed in

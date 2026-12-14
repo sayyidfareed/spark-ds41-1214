@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <string>
 #include <vector>
 
@@ -162,7 +163,9 @@ int wide_mt() {
 // its norm, and the fused order costs it about 2 % (64 CTAs of 256 threads instead of 640).
 int norm_nt(const dsk::GemvCfg& c, int R) {
   static const bool on = getenv("DSGB10_NORM_EXACT") && atoi(getenv("DSGB10_NORM_EXACT"));
-  if (exact_solo() && !g_xbody) return 0;  // copy drafts: the solo bodies only
+  // copy drafts: a plain wide step keeps D / 8 (the solo bodies only); a 9..16-row step of several entries still takes
+  // the fused order, or its rows differ from those of the same sessions alone (issue #18)
+  if (exact_solo() && !g_xbody && R > kDecodeRows) return 0;
   return on && (R <= kDecodeRows || wide_exact()) ? 32 * c.wn * c.wk : 0;
 }
 // exact: DSGB10_R16_EXACT=bits runs parts of a 9..16-row step through the kernels of a step of at most 8 rows, in two
@@ -569,6 +572,40 @@ void Model::Impl::use_slot(int s) {
   for (int L = 0; L < kLayers; ++L) ring_kv[L] = ring_kv0[L] + u * kRingKvBytes, ring_sc[L] = ring_sc0[L] + u * kRingScBytes;
   for (int k = 0; k < kKvSlots; ++k) kvs[k] = kvs0[k].at(u);
   spec_use_slot(u);  // the draft module's windows, once bound
+}
+
+void Model::Impl::secure_clear_slot(int s) {
+  if (s < 0 || s >= nslots) die("model: secure_clear_slot %d of %d", s, nslots);
+  const int u0 = unit_of[s];
+  const int u1 = (s + 1 < nslots) ? unit_of[s + 1] : nunits;
+  for (int u = u0; u < u1; ++u) {
+    for (int L = 0; L < kLayers; ++L) {
+      CUDA_CHECK(cudaMemsetAsync(ring_kv0[L] + (size_t)u * kRingKvBytes, 0, kRingKvBytes, st));
+      CUDA_CHECK(cudaMemsetAsync(ring_sc0[L] + (size_t)u * kRingScBytes, 0, kRingScBytes, st));
+    }
+    for (int k = 0; k < kKvSlots; ++k) {
+      const detail::KvSrc kv = kvs0[k].at(u);
+      CUDA_CHECK(cudaMemsetAsync(kv.ckv, 0, kvs0[k].ckv_stride(), st));
+      CUDA_CHECK(cudaMemsetAsync(kv.csc, 0, kvs0[k].csc_stride(), st));
+      CUDA_CHECK(cudaMemsetAsync(kv.ik, 0, kvs0[k].ik_stride(), st));
+      CUDA_CHECK(cudaMemsetAsync(kv.iksc, 0, kvs0[k].iksc_stride(), st));
+      CUDA_CHECK(cudaMemsetAsync(kv.carry_kv, 0, detail::KvSrc::kCarryStride * sizeof(float), st));
+      CUDA_CHECK(cudaMemsetAsync(kv.carry_sc, 0, detail::KvSrc::kCarryStride * sizeof(float), st));
+    }
+    if (spec && spec->draft) {
+      spec->draft->use_slot(u);
+      for (int k = 0; k < dspark::kBlocks; ++k) {
+        const attn::Window w = spec->draft->window(k);
+        CUDA_CHECK(cudaMemsetAsync(w.kv, 0, kRingKvBytes, st));
+        CUDA_CHECK(cudaMemsetAsync(w.sc, 0, kRingScBytes, st));
+      }
+    }
+    std::vector<int32_t>& hh = hist_of(u);
+    if (!hh.empty()) explicit_bzero(hh.data(), hh.size() * sizeof(int32_t));
+    hh.clear();
+  }
+  spec_use_slot(cur_unit);
+  CUDA_CHECK(cudaStreamSynchronize(st));
 }
 
 attn::Window Model::Impl::step_win(int L) const {
@@ -1498,6 +1535,7 @@ void Model::bind(dsw::WeightFile& wf, comm::Ring& ring) { d_->bind(wf, ring); }
 void Model::bind_ring2(comm::Ring& ring) { d_->ch2 = ring.dev(), d_->has_ch2 = true; }
 size_t Model::code_head(int* raw_tiles) { return d_->code_head(raw_tiles); }
 void Model::use_slot(int s) { d_->use_slot(s); }
+void Model::secure_clear_slot(int s) { d_->secure_clear_slot(s); }
 int Model::slot() const { return d_->cur_slot; }
 int Model::slots() const { return d_->nslots; }
 int Model::slot_ctx(int s) const { return d_->slot_ctx_[s]; }

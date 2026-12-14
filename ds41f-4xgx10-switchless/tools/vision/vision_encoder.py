@@ -192,8 +192,9 @@ def fetch_video(record):
 def decode_videos(req):
     videos = req.get("videos")
     budget = req.get("frame_budget", a.max_images)
-    if not isinstance(budget, int) or isinstance(budget, bool) or not 1 <= budget <= a.max_images:
+    if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1:
         raise MediaError("invalid video frame budget")
+    budget = min(budget, a.max_images)
     if not isinstance(videos, list) or not 1 <= len(videos) <= budget:
         raise MediaError("not enough frame budget for the videos")
     results = []

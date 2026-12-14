@@ -2,10 +2,15 @@
 .claude/
 build/
 build-*/
+.build/
 target/
 __pycache__/
 *.o
 *.so
-# never commit secrets
+*.dsw
+# never commit local cluster configs or secrets
+scripts/local.sh
+ds41f-4xgx10-switchless/fleet/*.local.conf
 *.key
+*.sha256
 .env

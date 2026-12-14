@@ -16,9 +16,11 @@ pub const T_HELLO: u16 = 0x01;
 pub const T_SUBMIT: u16 = 0x02;
 pub const T_CANCEL: u16 = 0x03;
 pub const T_RELEASE: u16 = 0x04;
+pub const T_SECURE_FORGET: u16 = 0x05;
 pub const T_HELLO_ENGINE: u16 = 0x81;
 pub const T_TOKENS: u16 = 0x82;
 pub const T_DONE: u16 = 0x83;
+pub const T_SECURE_FORGET_ACK: u16 = 0x84;
 
 pub const FLAG_SEED: u32 = 1;
 pub const FLAG_KEEP: u32 = 2;
@@ -29,6 +31,12 @@ pub const FLAG_IMAGES: u32 = 8;
 /// reserved word. Drafts only (the engine verifies every token); only requests with a prediction set
 /// it, and only with `--prediction`.
 pub const FLAG_PREDICTION: u32 = 16;
+/// Opt into the ordinary connection-scoped RAM image cache when the engine also enables it.
+pub const FLAG_IMAGE_CACHE: u32 = 32;
+/// Opt into ordinary durable image caching when RAM caching is also enabled.
+pub const FLAG_DURABLE_IMAGE_CACHE: u32 = 64;
+/// Secure chat request: no logs, no reuse, text-only, active slot erasure on completion.
+pub const FLAG_SECURE: u32 = 128;
 
 pub const TOK_LOGPROBS: u32 = 1;
 pub const TOK_TOP: u32 = 2;
@@ -138,9 +146,11 @@ pub enum Frame {
     Submit(Submit),
     Cancel { req_id: u64 },
     Release { session_id: u64 },
+    SecureForget { req_id: u64 },
     HelloEngine(HelloEngine),
     Tokens(Tokens),
     Done(Done),
+    SecureForgetAck { req_id: u64, forgotten: u32 },
 }
 
 // ------------------------------------------------------------------ encoding
@@ -217,6 +227,11 @@ impl Frame {
                 w.u64(*session_id);
                 w.finish()
             }
+            Frame::SecureForget { req_id } => {
+                let mut w = W::new(T_SECURE_FORGET);
+                w.u64(*req_id);
+                w.finish()
+            }
             Frame::HelloEngine(h) => {
                 let mut w = W::new(T_HELLO_ENGINE);
                 w.u32(h.version).u32(h.max_context).u32(h.vocab_size).u32(h.eos_id).u32(h.max_sessions);
@@ -245,6 +260,11 @@ impl Frame {
                 w.u64(d.req_id).u32(d.reason as u32).u32(d.prompt_tokens).u32(d.cached_tokens).u32(d.completion_tokens);
                 w.u64(d.queue_us).u64(d.prefill_us).u64(d.decode_us).u32(d.error.len() as u32).u32(0);
                 w.0.extend_from_slice(d.error.as_bytes());
+                w.finish()
+            }
+            Frame::SecureForgetAck { req_id, forgotten } => {
+                let mut w = W::new(T_SECURE_FORGET_ACK);
+                w.u64(*req_id).u32(*forgotten).u32(0);
                 w.finish()
             }
         }
@@ -321,6 +341,13 @@ impl Frame {
             }
             T_CANCEL => Frame::Cancel { req_id: r.u64()? },
             T_RELEASE => Frame::Release { session_id: r.u64()? },
+            T_SECURE_FORGET => Frame::SecureForget { req_id: r.u64()? },
+            T_SECURE_FORGET_ACK => {
+                let req_id = r.u64()?;
+                let forgotten = r.u32()?;
+                let _reserved = r.u32()?;
+                Frame::SecureForgetAck { req_id, forgotten }
+            }
             T_HELLO_ENGINE => {
                 let version = r.u32()?;
                 let max_context = r.u32()?;
@@ -478,6 +505,40 @@ mod tests {
         let b = Frame::Submit(s.clone()).encode();
         assert_eq!(Frame::decode(T_SUBMIT, &b[8..], |_| 0).unwrap(), Frame::Submit(s.clone()));
         assert_eq!(s.image_spans().unwrap(), vec![(1, 3, 11), (5, 4, 22)]);
+
+        // Cache flags do not insert any fields, and prediction always precedes the image payload.
+        // Check literal bit values and byte offsets as well as the decoder's round trip.
+        let arrays_end = 8 + SUBMIT_FIXED + 4 * (s.stop_ids.len() + s.prompt.len());
+        for (cache_flags, cache_bits) in [
+            (0, 0),
+            (FLAG_IMAGE_CACHE, 32),
+            (FLAG_IMAGE_CACHE | FLAG_DURABLE_IMAGE_CACHE, 96),
+        ] {
+            for predict in [false, true] {
+                let mut candidate = s.clone();
+                candidate.flags |= cache_flags;
+                let expected_prediction = if predict {
+                    candidate.flags |= FLAG_PREDICTION;
+                    candidate.prediction = vec![12, 34];
+                    [12u32.to_le_bytes(), 34u32.to_le_bytes()].concat()
+                } else {
+                    Vec::new()
+                };
+                let frame = Frame::Submit(candidate.clone()).encode();
+                assert_eq!(
+                    u32::from_le_bytes(frame[56..60].try_into().unwrap()),
+                    8 | cache_bits | if predict { 16 } else { 0 },
+                );
+                assert_eq!(
+                    u32::from_le_bytes(frame[76..80].try_into().unwrap()),
+                    candidate.prediction.len() as u32,
+                );
+                let image_start = arrays_end + expected_prediction.len();
+                assert_eq!(&frame[arrays_end..image_start], &expected_prediction);
+                assert_eq!(&frame[image_start..], &part);
+                assert_eq!(Frame::decode(T_SUBMIT, &frame[8..], |_| 0).unwrap(), Frame::Submit(candidate));
+            }
+        }
         // what rank 0 refuses, the mock refuses: a row short, a row over, no images, a span out of range
         let with = |part: Vec<u8>| Frame::decode(T_SUBMIT, &Frame::Submit(Submit { images: Some(part), ..s.clone() }).encode()[8..], |_| 0);
         assert!(with(part[..part.len() - 2].to_vec()).is_err());

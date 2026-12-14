@@ -140,7 +140,9 @@ void Pool::give_off(size_t off, size_t bytes) {
   free.emplace(off, len);
 }
 
-Store::~Store() = default;
+Store::~Store() {
+  if (durable_workspace) CUDA_CHECK(cudaFree(durable_workspace));
+}
 
 Store& Model::Impl::store_of() {
   if (!store_s) store_s = std::make_unique<Store>();
@@ -333,6 +335,180 @@ void Model::Impl::state_keep(uint64_t gen) {
                 "in %.1f ms\n", n, s.dbytes / 1073741824.0, 1e3 * (t1 - t0), f.size() / 1024.0, 1e3 * (wall_s() - t1));
 }
 
+namespace {
+
+constexpr int32_t kDurablePage = 1, kDurableWindow = 2;
+
+size_t durable_size(const durable::Header& hd) {
+  return sizeof hd + (sizeof(uint64_t) + hd.page_bytes) * hd.pages + sizeof(uint64_t) + hd.window_bytes;
+}
+
+durable::Header durable_layout(int snap, bool spec) {
+  durable::Header hd;
+  hd.snap = snap;
+  hd.saved = snap & ~1;
+  hd.pages = (hd.saved - 1) / kPagePos + 1;
+  hd.page_bytes = kPageBytes;
+  hd.window_bytes = snap_bytes(spec);
+  hd.file_bytes = durable_size(hd);
+  return hd;
+}
+
+}  // namespace
+
+void Model::Impl::state_durable_config(const std::string& base, size_t bytes, uint64_t run_id) {
+  store_of().durable.configure(base, bytes, run_id);
+}
+
+void Model::Impl::state_mark_ordinary_durable(int h) {
+  Store& s = store_of();
+  const auto it = s.sess.find(h);
+  if (it != s.sess.end() && it->second.ram_only && !it->second.disk) it->second.ordinary_durable = true;
+}
+
+bool Model::Impl::state_durable_save(int h, uint64_t generation, int snap, bool encoder_only) {
+  Store& s = store_of();
+  const auto it = s.sess.find(h);
+  if (it == s.sess.end()) return false;
+  const Store::Sess& ss = it->second;
+  const auto window = ss.snaps.find(snap);
+  const int saved = snap & ~1;
+  if (!ss.ordinary_durable || !ss.ram_only || ss.disk || snap < kSnapRows || snap > opt.max_ctx ||
+      saved > ss.saved || window == ss.snaps.end() || !window->second) return false;
+  auto hd = durable_layout(snap, spec != nullptr);
+  if (static_cast<size_t>(hd.pages) > ss.pages.size()) return false;
+  hd.run_id = s.durable.run_id(), hd.generation = generation, hd.rank = rank;
+  hd.encoder_only = encoder_only;
+  hd.checksum = durable::header_checksum(hd);
+
+  return s.durable.save(generation, hd.file_bytes, [&](int fd) {
+    std::vector<uint8_t> staging(std::max(hd.page_bytes, hd.window_bytes));
+    if (!durable::put(fd, &hd, sizeof hd)) return false;
+    const auto copy = [&](const uint8_t* src, size_t bytes) {
+      return cudaMemcpyAsync(staging.data(), src, bytes, cudaMemcpyDeviceToHost, st) == cudaSuccess &&
+             cudaStreamSynchronize(st) == cudaSuccess;
+    };
+    for (int i = 0; i < hd.pages; ++i) {
+      if (!ss.pages[i] || !copy(ss.pages[i], hd.page_bytes)) return false;
+      const int positions = hd.saved - i * kPagePos;
+      if (positions < kPagePos) {
+        // The free part of an allocated page may still contain rows of earlier sessions.
+        for (int k = 0; k < kKvSlots; ++k) {
+          const int ratio = k < 3 ? 2 : 1;
+          for (int a = 0; a < 4; ++a)
+            std::memset(staging.data() + page_off(k, a) + positions / ratio * kArr[a],
+                        0, (kPagePos / ratio - positions / ratio) * kArr[a]);
+        }
+      }
+      if (!durable::put_block(fd, staging.data(), hd.page_bytes,
+                              durable::block_seed(generation, kDurablePage, i))) return false;
+    }
+    if (!copy(window->second, hd.window_bytes)) return false;
+    if (encoder_only) {
+      // CED encoder snapshots only initialize layers before its decoder split.
+      for (int layer = kCedFirstDecoderLayer; layer < kLayers; ++layer) {
+        std::memset(snap_kv(staging.data(), layer), 0, kSnapKv);
+        std::memset(snap_sc(staging.data(), layer), 0, kSnapSc);
+      }
+      if (spec) std::memset(staging.data() + kSnapBytes, 0, hd.window_bytes - kSnapBytes);
+    }
+    return durable::put_block(fd, staging.data(), hd.window_bytes,
+                              durable::block_seed(generation, kDurableWindow, hd.snap));
+  });
+}
+
+DurableLoadResult Model::Impl::state_durable_load(int h, uint64_t generation, int snap, bool encoder_only) {
+  Store& s = store_of();
+  using Result = DurableLoadResult;
+  if (h <= 0 || s.sess.count(h) || !s.pool.base) return Result::Precondition;
+  const bool dedicated = s.durable_workspace != nullptr;
+  if (dedicated && s.durable_workspace_handle) return Result::Precondition;
+  Result failure = Result::FileOpenOrMetadata;
+  Store::Sess restored;
+  restored.ram_only = true;
+  const bool ok = s.durable.load(generation, [&](int fd, uint64_t bytes) {
+    durable::Header hd;
+    if (bytes < sizeof hd) {
+      failure = Result::LayoutOrHeaderChecksum;
+      return false;
+    }
+    if (!durable::transfer(fd, &hd, sizeof hd, false)) {
+      failure = Result::FileReadOrBlockChecksum;
+      return false;
+    }
+    failure = Result::LayoutOrHeaderChecksum;
+    if (hd.magic != durable::Header{}.magic || hd.checksum != durable::header_checksum(hd) || hd.reserved ||
+        hd.rank != rank || hd.run_id != s.durable.run_id() || hd.generation != generation ||
+        hd.page_bytes != kPageBytes || hd.window_bytes != snap_bytes(spec != nullptr) ||
+        hd.snap != snap || hd.snap < kSnapRows || hd.snap > opt.max_ctx || hd.saved != (hd.snap & ~1) ||
+        hd.pages != (hd.saved - 1) / kPagePos + 1 || hd.encoder_only != encoder_only ||
+        hd.file_bytes != bytes || durable_size(hd) != bytes) return false;
+    const size_t device_bytes = Pool::round(hd.page_bytes) * hd.pages + Pool::round(hd.window_bytes);
+    const size_t capacity = dedicated ? s.durable_workspace_bytes : s.pool.size - s.bytes;
+    if (device_bytes > capacity) {
+      failure = Result::PoolHeadroom;
+      return false;
+    }
+    std::vector<uint8_t> staging(std::max(hd.page_bytes, hd.window_bytes));
+    size_t offset = 0;
+    const auto take = [&](size_t n) {
+      if (dedicated) {
+        auto* ptr = s.durable_workspace + offset;
+        offset += Pool::round(n);  // device_bytes prevalidated the entire allocation
+        return ptr;
+      }
+      uint8_t* ptr = s.pool.take(n);
+      if (ptr) s.bytes += Pool::round(n);
+      return ptr;
+    };
+    const auto copy = [&](uint8_t* dst, size_t n) {
+      if (!dst) {
+        failure = Result::PoolFragmentation;
+        return false;
+      }
+      failure = Result::DeviceStaging;
+      return cudaMemcpyAsync(dst, staging.data(), n, cudaMemcpyHostToDevice, st) == cudaSuccess &&
+             cudaStreamSynchronize(st) == cudaSuccess;
+    };
+    for (int i = 0; i < hd.pages; ++i) {
+      failure = Result::FileReadOrBlockChecksum;
+      if (!durable::get_block(fd, staging.data(), hd.page_bytes,
+                              durable::block_seed(generation, kDurablePage, i))) return false;
+      restored.pages.push_back(take(hd.page_bytes));
+      if (!copy(restored.pages.back(), hd.page_bytes)) return false;
+    }
+    failure = Result::FileReadOrBlockChecksum;
+    if (!durable::get_block(fd, staging.data(), hd.window_bytes,
+                            durable::block_seed(generation, kDurableWindow, hd.snap))) return false;
+    uint8_t* window = take(hd.window_bytes);
+    restored.snaps.emplace(hd.snap, window);
+    restored.saved = hd.saved;
+    return copy(window, hd.window_bytes);
+  });
+  if (!ok) {
+    if (!dedicated) {
+      for (auto* page : restored.pages) store_release(page, kPageBytes);
+      for (const auto& [pos, window] : restored.snaps) store_release(window, snap_bytes(spec != nullptr));
+    }
+    // Dedicated copies are synchronous with the host buffer; no source handle was published.
+    return failure;
+  }
+  // A caller may expose this handle only after all ranks return success.
+  // It is ephemeral and cannot itself create a durable generation.
+  restored.used = s.clock;
+  s.sess.emplace(h, std::move(restored));
+  if (dedicated) s.durable_workspace_handle = h;
+  return Result::Ok;
+}
+
+void Model::Impl::state_durable_drop(uint64_t generation) {
+  store_of().durable.drop(generation);
+}
+
+bool Model::Impl::state_durable_prune(const std::vector<uint64_t>& committed) {
+  return store_of().durable.prune(committed);
+}
+
 void Model::Impl::state_reserve(size_t bytes) {
   Store& s = store_of();
   if (s.pool.base) die("state: the store's pool is reserved once");
@@ -345,8 +521,8 @@ void Model::Impl::state_reserve(size_t bytes) {
   s.pool.free.emplace(0, bytes);
 }
 
-// A block for session h. While none is free, the least recently used session that the current command
-// does not use is evicted (every rank evicts the same): spilled to the disk tier, or freed without one;
+// A block for session h. Evict an unpinned RAM-only session first; otherwise evict the least recently
+// used unpinned session. Every rank makes the same choice. RAM-only sessions are always freed;
 // nullptr when none is left to evict.
 uint8_t* Model::Impl::store_alloc(int h, size_t bytes) {
   Store& s = store_of();
@@ -356,10 +532,15 @@ uint8_t* Model::Impl::store_alloc(int h, size_t bytes) {
       return p;
     }
     int victim = -1;
-    uint64_t oldest = UINT64_MAX;
-    for (const auto& [k, ss] : s.sess)
-      if (k != h && !ss.disk && ss.used < oldest && std::find(s.pinned.begin(), s.pinned.end(), k) == s.pinned.end())
-        victim = k, oldest = ss.used;
+    const Store::Sess* selected = nullptr;
+    for (const auto& [k, ss] : s.sess) {
+      if (k == h || k == s.durable_workspace_handle || ss.disk ||
+          std::find(s.pinned.begin(), s.pinned.end(), k) != s.pinned.end()) continue;
+      if (!selected || (ss.ram_only != selected->ram_only ? ss.ram_only : ss.used < selected->used)) {
+        victim = k;
+        selected = &ss;
+      }
+    }
     if (victim < 0) {
       if (rank == 0)
         std::printf("state: no room for %.1f MiB of session %d's state (%.2f of %.2f GiB in use)\n",
@@ -414,8 +595,13 @@ size_t Model::Impl::disk_take(int h, size_t bytes) {
 void Model::Impl::state_spill(int h) {
   Store& s = store_of();
   const auto it = s.sess.find(h);
-  if (it == s.sess.end() || it->second.disk) return;
+  if (it == s.sess.end() || it->second.disk || h == s.durable_workspace_handle) return;
   Store::Sess& ss = it->second;
+  if (ss.ram_only) {
+    state_free(h);
+    s.evicted.push_back(h);
+    return;
+  }
   const bool sp = spec != nullptr;
   const double t0 = wall_s();
   std::vector<size_t> dp;
@@ -471,11 +657,73 @@ void Model::Impl::state_spill(int h) {
                 1e3 * (wall_s() - t0));
 }
 
+bool Model::Impl::state_stage_spilled_snapshot(int source, int fresh, int snap) {
+  Store& s = store_of();
+  if (source <= 0 || fresh <= 0 || s.sess.count(fresh) || !s.disk || !s.pool.base ||
+      snap < kSnapRows || snap > opt.max_ctx) return false;
+  const auto it = s.sess.find(source);
+  if (it == s.sess.end() || !it->second.disk || it->second.ram_only) return false;
+  const Store::Sess& src = it->second;
+  const int saved = snap & ~1;  // an odd window restarts one position earlier
+  const size_t pages = (saved - 1) / kPagePos + 1;
+  const auto window = src.dsnaps.find(snap);
+  if (saved > src.saved || pages > src.dpages.size() || window == src.dsnaps.end()) return false;
+  const size_t window_bytes = snap_bytes(spec != nullptr);
+  const size_t bytes = pages * Pool::round(kPageBytes) + Pool::round(window_bytes);
+  // Optional work must leave the incumbent plan available while the spill writer catches up.
+  if (bytes > s.pool.size - s.bytes || !s.disk->is_written(src.dseq)) return false;
+
+  // Reserve the destination without store_alloc: pressure here must never evict
+  // a resident fallback or change the source's disk blocks.
+  Store::Sess staged;
+  staged.pages.reserve(pages);
+  auto take = [&](size_t n) {
+    auto* ptr = s.pool.take(n);
+    if (ptr) s.bytes += Pool::round(n);
+    return ptr;
+  };
+  auto release = [&] {
+    for (auto* page : staged.pages) store_release(page, kPageBytes);
+    for (const auto& [pos, ptr] : staged.snaps) store_release(ptr, window_bytes);
+    return false;
+  };
+  for (size_t i = 0; i < pages; ++i) {
+    auto* page = take(kPageBytes);
+    if (!page) return release();
+    staged.pages.push_back(page);
+  }
+  auto* target = take(window_bytes);
+  if (!target) return release();
+  staged.snaps.emplace(snap, target);
+
+  auto read = [&](void* dst, size_t n, size_t off) {
+    if (!s.disk->try_read(dst, n, off, st)) return false;
+    sum_block(dst, n, s.disk->sum(off, true), st);
+    return true;
+  };
+  size_t copied = 0;
+  while (copied < pages && read(staged.pages[copied], kPageBytes, src.dpages[copied])) ++copied;
+  const bool window_copied = copied == pages && read(target, window_bytes, window->second);
+  CUDA_CHECK(cudaStreamSynchronize(st));  // finish any queued copies before verifying or releasing blocks
+  if (!window_copied) return release();
+  const auto valid = [&](size_t off) { return *s.disk->sum(off, true) == *s.disk->sum(off, false); };
+  for (size_t i = 0; i < pages; ++i)
+    if (!valid(src.dpages[i])) return release();
+  if (!valid(window->second)) return release();
+
+  // Encoder-only validity is carried by the server's snapshot metadata. This
+  // is still a text handle so the selected window can be copied into its fork.
+  staged.saved = saved;
+  staged.used = s.clock;
+  s.sess.emplace(fresh, std::move(staged));
+  return true;
+}
+
 // Session h back from the disk tier (after its writes), as far as the store has room: pages in order
 // (saved shrinks to what came back), the end snapshot, then window snapshots from the latest down; what
 // does not fit is dropped, as a save that finds no room would. Every block that comes back is checked
 // against its checksum from the way out; every rank logs a mismatch, and rank 0 the time it took.
-void Model::Impl::state_unspill(int h) {
+void Model::Impl::state_unspill(int h, int window_limit, int preferred_snap) {
   Store& s = store_of();
   const auto it = s.sess.find(h);
   if (it == s.sess.end() || !it->second.disk) return;
@@ -487,8 +735,13 @@ void Model::Impl::state_unspill(int h) {
   const double t1 = wall_s();
   size_t got = 0;
   std::vector<size_t> back;  // the file offsets of the blocks that came back
+  bool read_failed = false;
   const auto read = [&](uint8_t* dst, size_t bytes, size_t off) {
-    s.disk->read(dst, bytes, off, st);
+    if (read_failed) return;
+    if (!s.disk->try_read(dst, bytes, off, st)) {
+      read_failed = true;
+      return;
+    }
     sum_block(dst, bytes, s.disk->sum(off, true), st);
     back.push_back(off);
     got += Pool::round(bytes);
@@ -497,14 +750,55 @@ void Model::Impl::state_unspill(int h) {
   for (size_t i = 0; i < ss.dpages.size(); ++i) {
     uint8_t* p = store_alloc(h, kPageBytes);
     if (!p) break;
-    read(p, kPageBytes, ss.dpages[i]);
     ss.pages.push_back(p);
   }
   ss.saved = std::min(ss.saved, (int)ss.pages.size() * kPagePos);
-  if (ss.dend != Pool::kNone && ss.end_pos <= ss.saved)
-    if ((ss.end = store_alloc(h, end_bytes(sp)))) read(ss.end, end_bytes(sp), ss.dend);
-  if (!ss.end) ss.end_pos = -1;
+  const auto restore_end = [&] {
+    if (ss.dend != Pool::kNone && ss.end_pos <= ss.saved)
+      if ((ss.end = store_alloc(h, end_bytes(sp)))) read(ss.end, end_bytes(sp), ss.dend);
+    if (!ss.end) ss.end_pos = -1;
+  };
+  if (preferred_snap < 0) restore_end();
+
+  // Pages alone cannot resume a displaced session. Give one reachable window
+  // priority over later snapshots, which may lie beyond the pages that fit.
+  const auto window_at = [&](int saved) {
+    if (preferred_snap >= 0 && (preferred_snap & ~1) <= saved) {
+      auto exact = ss.dsnaps.find(preferred_snap);
+      if (exact != ss.dsnaps.end()) return exact;
+    }
+    const int cap = std::min(saved, window_limit);
+    if (cap <= 0) return ss.dsnaps.end();
+    auto it = ss.dsnaps.upper_bound(cap | 1);  // odd snapshot keys restart one position earlier
+    if (it == ss.dsnaps.begin()) return ss.dsnaps.end();
+    --it;
+    return it->first > 1 ? it : ss.dsnaps.end();
+  };
+  auto window = window_at(ss.saved);
+  if (window != ss.dsnaps.end()) {
+    uint8_t* buf = store_alloc(h, snap_bytes(sp));
+    if (!buf && !ss.end && !ss.pages.empty() && kPageBytes >= snap_bytes(sp)) {
+      const int shorter = std::min(ss.saved, (int)(ss.pages.size() - 1) * kPagePos);
+      auto earlier = window_at(shorter);
+      if (earlier != ss.dsnaps.end()) {
+        // The last page has not been read. Exchange it for a snapshot only
+        // if the remaining contiguous pages cover that snapshot's restart.
+        store_release(ss.pages.back(), kPageBytes);
+        ss.pages.pop_back();
+        ss.saved = shorter;
+        window = earlier;
+        buf = store_alloc(h, snap_bytes(sp));
+      }
+    }
+    if (buf) {
+      read(buf, snap_bytes(sp), window->second);
+      ss.snaps.emplace(window->first, buf);
+    }
+  }
+  if (preferred_snap >= 0) restore_end();
+  for (size_t i = 0; i < ss.pages.size(); ++i) read(ss.pages[i], kPageBytes, ss.dpages[i]);
   for (auto i = ss.dsnaps.rbegin(); i != ss.dsnaps.rend(); ++i) {
+    if (ss.snaps.count(i->first)) continue;
     uint8_t* b = store_alloc(h, snap_bytes(sp));
     if (!b) break;
     read(b, snap_bytes(sp), i->second);
@@ -520,7 +814,11 @@ void Model::Impl::state_unspill(int h) {
     std::printf("state: session %d: ERROR: %zu of %zu blocks read back from the disk differ from what was spilled "
                 "(rank %d)\n", h, bad, back.size(), rank);
   // a kept session is not continued from a state that is not the one it left: the next start is clean
-  if (bad && ss.kept) die("state: session %d, kept by an earlier run, came back different from the disk (rank %d)", h, rank);
+  if ((bad || read_failed) && ss.kept) die("state: session %d, kept by an earlier run, came back different from the disk (rank %d)", h, rank);
+  if (bad || read_failed) {
+    state_free(h);
+    return;
+  }
   ss.kept = false;
   disk_release(s, ss, sp);
   ss.disk = false;
@@ -752,7 +1050,22 @@ void Model::Impl::state_free(int h) {
   Store& s = store_of();
   const auto it = s.sess.find(h);
   if (it == s.sess.end()) return;
+  if (h == s.durable_workspace_handle) {
+    // The slot and any copied window consume the source on the model stream.
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    s.sess.erase(it);
+    s.durable_workspace_handle = 0;
+    return;
+  }
   Store::Sess& ss = it->second;
+  if (ss.secure) {
+    for (uint8_t* p : ss.pages)
+      if (p) CUDA_CHECK(cudaMemsetAsync(p, 0, kPageBytes, st));
+    for (auto& sn : ss.snaps)
+      if (sn.second) CUDA_CHECK(cudaMemsetAsync(sn.second, 0, snap_bytes(spec != nullptr), st));
+    if (ss.end) CUDA_CHECK(cudaMemsetAsync(ss.end, 0, end_bytes(spec != nullptr), st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+  }
   for (uint8_t* p : ss.pages) store_release(p, kPageBytes);
   for (auto& sn : ss.snaps) store_release(sn.second, snap_bytes(spec != nullptr));
   store_release(ss.end, end_bytes(spec != nullptr));
@@ -765,10 +1078,14 @@ void Model::Impl::state_copy_snaps(int src, int dst, int upto) {
   Store& s = store_of();
   const auto it = s.sess.find(src);
   if (it == s.sess.end() || src == dst) return;
+  const auto to = s.sess.find(dst);
+  if (it->second.ram_only && (to == s.sess.end() || !to->second.ram_only))
+    die("state: RAM-only session cannot copy snapshots into a spillable session");
   if (it->second.disk) {
     s.pinned.push_back(dst);
     state_unspill(src);
     s.pinned.pop_back();
+    if (!s.sess.count(src)) return;  // unspill discarded a failed read
   }
   it->second.used = ++s.clock;
   const std::vector<std::pair<int, uint8_t*>> from(it->second.snaps.begin(), it->second.snaps.upper_bound(upto));
@@ -798,6 +1115,27 @@ void Model::Impl::state_drop_snap(int h, int pos) {
 }
 
 void Model::state_reserve(size_t bytes) { d_->state_reserve(bytes); }
+size_t Model::state_durable_workspace_bound() const {
+  if (d_->opt.max_ctx < kSnapRows) return 0;
+  const size_t pages = (static_cast<size_t>(d_->opt.max_ctx) - 1) / kPagePos + 1;
+  return pages * Pool::round(kPageBytes) + Pool::round(snap_bytes(d_->spec != nullptr));
+}
+bool Model::state_reserve_durable_workspace(size_t bytes) {
+  Store& s = d_->store_of();
+  if (!bytes || s.durable_workspace) return false;
+  void* base = nullptr;
+  if (cudaMalloc(&base, bytes) != cudaSuccess) return false;
+  s.durable_workspace = static_cast<uint8_t*>(base);
+  s.durable_workspace_bytes = bytes;
+  return true;
+}
+void Model::state_release_durable_workspace() {
+  Store& s = d_->store_of();
+  if (s.durable_workspace_handle) die("state: ordinary durable workspace still in use");
+  if (s.durable_workspace) CUDA_CHECK(cudaFree(s.durable_workspace));
+  s.durable_workspace = nullptr;
+  s.durable_workspace_bytes = 0;
+}
 size_t Model::state_capacity() const { return d_->store_s ? d_->store_s->pool.size : 0; }
 void Model::state_pin(const std::vector<int>& h) { d_->store_of().pinned = h; }
 std::vector<int> Model::state_evicted() {
@@ -813,6 +1151,17 @@ void Model::state_restore(int h, int pos) { d_->state_restore(h, pos); }
 void Model::state_restore_end(int h) { d_->state_restore_end(h); }
 void Model::state_drop(int h, int from) { d_->state_drop(h, from); }
 void Model::state_free(int h) { d_->state_free(h); }
+void Model::state_mark_ram_only(int h) {
+  Store::Sess& ss = d_->store_of().use(h);
+  if (ss.disk) die("state: session %d is already on disk", h);
+  ss.ram_only = true;
+}
+void Model::state_mark_secure(int h) {
+  Store::Sess& ss = d_->store_of().use(h);
+  if (ss.disk) die("state: session %d is already on disk", h);
+  ss.ram_only = true;
+  ss.secure = true;
+}
 void Model::state_copy_snaps(int src, int dst, int upto) { d_->state_copy_snaps(src, dst, upto); }
 void Model::state_drop_snap(int h, int pos) { d_->state_drop_snap(h, pos); }
 uint64_t Model::state_kept_check(const std::string& base, uint64_t run_id, double max_age_s, size_t* bytes,
@@ -823,6 +1172,20 @@ void Model::state_disk(const std::string& base, size_t bytes, size_t staging, bo
   d_->state_disk(base, bytes, staging, reuse, run_id);
 }
 void Model::state_keep(uint64_t gen) { d_->state_keep(gen); }
+void Model::state_durable_config(const std::string& base, size_t bytes, uint64_t run_id) {
+  d_->state_durable_config(base, bytes, run_id);
+}
+size_t Model::state_durable_file_bound(int snap) const {
+  if (snap < kSnapRows || snap > d_->opt.max_ctx) return 0;
+  // All ranks use the same page geometry. Include the optional draft window
+  // so the head's charge covers even a rank that stores the larger layout.
+  return durable_layout(snap, true).file_bytes;
+}
+void Model::state_mark_ordinary_durable(int h) { d_->state_mark_ordinary_durable(h); }
+bool Model::state_durable_save(int h, uint64_t generation, int snap, bool encoder_only) { return d_->state_durable_save(h, generation, snap, encoder_only); }
+DurableLoadResult Model::state_durable_load(int h, uint64_t generation, int snap, bool encoder_only) { return d_->state_durable_load(h, generation, snap, encoder_only); }
+void Model::state_durable_drop(uint64_t generation) { d_->state_durable_drop(generation); }
+bool Model::state_durable_prune(const std::vector<uint64_t>& committed) { return d_->state_durable_prune(committed); }
 uint64_t Model::state_kept() const { return d_->store_s ? d_->store_s->loaded_gen : 0; }
 std::vector<int> Model::state_sessions() const {
   std::vector<int> v;
@@ -834,7 +1197,10 @@ size_t Model::state_disk_capacity() const { return d_->store_s && d_->store_s->d
 size_t Model::state_disk_bytes() const { return d_->store_s ? d_->store_s->dbytes : 0; }
 std::string Model::state_disk_path() const { return d_->store_s && d_->store_s->disk ? d_->store_s->disk->path() : ""; }
 void Model::state_spill(int h) { d_->state_spill(h); }
-void Model::state_unspill(int h) { d_->state_unspill(h); }
+void Model::state_unspill(int h, int window_limit, int preferred_snap) { d_->state_unspill(h, window_limit, preferred_snap); }
+bool Model::state_stage_spilled_snapshot(int source, int fresh, int snap) {
+  return d_->state_stage_spilled_snapshot(source, fresh, snap);
+}
 Model::StateInfo Model::state_info(int h) const {
   StateInfo r;
   if (!d_->store_s) return r;
@@ -852,8 +1218,9 @@ Model::StateInfo Model::state_info(int h) const {
     return r;
   }
   r.end_pos = ss.end ? ss.end_pos : -1;
+  r.window_bytes = Pool::round(snap_bytes(spec));
   for (const auto& sn : ss.snaps) r.snaps.push_back(sn.first);
-  r.bytes = ss.pages.size() * Pool::round(kPageBytes) + ss.snaps.size() * Pool::round(snap_bytes(spec)) +
+  r.bytes = ss.pages.size() * Pool::round(kPageBytes) + ss.snaps.size() * r.window_bytes +
             (ss.end ? Pool::round(end_bytes(spec)) : 0);
   return r;
 }

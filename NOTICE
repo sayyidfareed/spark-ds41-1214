@@ -33,3 +33,12 @@ No model weights are included.
 
 Fork of blaesus/dsgx10 by Andy Shu (MIT). Changes by Patrick Moorhead.
 The upstream LICENSE is unchanged and covers the changes too. The changes are listed in CHANGES.md.
+
+## This fork (spark-ds41-1214)
+
+Fork of Picom-code/pico-dgx-ds4 (MIT, Patrick Moorhead) and blaesus/dsgx10 (MIT, Andy Shu), incorporating
+cherry-picked engine, vision, and frontend hardening from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (MIT),
+plus spark-ds41-1214's DeepSeek-V4.1-Flash-1214 control-token span protection, scattered-shard vision packer,
+OpenAI `response_format` forwarding, DSML-in-reasoning recovery, Issue #35 LoopGuard, `cache-fix v4`,
+isolated `--secure` zero-retention mode, and turnkey 4-Spark ring/switch setup scripts.
+All upstream MIT license terms in LICENSE remain unchanged and apply to this fork.

@@ -18,6 +18,16 @@ GLOBS = [
 ] + sys.argv[1:]
 
 
+# If a host keeps raw conversion shards alongside its converted .dsw weights,
+# evict those shards too so stale page cache never starves CUDA allocations on GB10.
+for arg in sys.argv[1:]:
+    expanded = os.path.expanduser(arg)
+    if expanded.endswith(".dsw"):
+        parent = os.path.dirname(os.path.dirname(expanded))
+        for sub_dir in ("inputs", "raw", "raw-derisked"):
+            GLOBS.append(os.path.join(parent, sub_dir, "*.safetensors"))
+
+
 def mem_free_gb():
     with open("/proc/meminfo") as f:
         for line in f:

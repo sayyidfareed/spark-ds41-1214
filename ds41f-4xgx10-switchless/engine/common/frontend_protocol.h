@@ -15,11 +15,13 @@ enum MsgType : uint16_t {
   kHello = 0x01,    // HelloFe
   kSubmit = 0x02,   // SubmitHeader, uint32 stop_ids[n_stop_ids], uint32 prompt[n_prompt]
   kCancel = 0x03,   // Cancel
-  kRelease = 0x04,  // Release
+  kRelease = 0x04,       // Release
+  kSecureForget = 0x05,  // SecureForget (secure socket only)
   // rank 0 -> front-end
-  kHelloEngine = 0x81,  // HelloEngine, char name[name_len]
-  kTokens = 0x82,       // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]
-  kDone = 0x83,         // DoneHeader, char error[error_len]
+  kHelloEngine = 0x81,     // HelloEngine, char name[name_len]
+  kTokens = 0x82,          // TokensHeader, uint32 ids[n], [float logprob[n]], [TopLogprob top[n * n_top]]
+  kDone = 0x83,            // DoneHeader, char error[error_len]
+  kSecureForgetAck = 0x84, // SecureForgetAck
 };
 
 struct FrameHeader {
@@ -44,6 +46,7 @@ enum SubmitFlags : uint32_t {
   // prompt[] (before the image part). Drafts only: the engine verifies every token. Only requests with a prediction
   // set it, and only a front-end started with --prediction; other SUBMITs are unchanged.
   kFlagPrediction = 16,
+  kFlagSecure = 128,  // no-log, no-reuse, text-only, active slot erasure on completion
 };
 
 // An image's span of the prompt: positions [start, start + rows), every id 129264 (<｜deepseek_image｜>);
@@ -82,6 +85,16 @@ struct Cancel {
 
 struct Release {
   uint64_t session_id;
+};
+
+struct SecureForget {
+  uint64_t req_id;
+};
+
+struct SecureForgetAck {
+  uint64_t req_id;
+  uint32_t forgotten;
+  uint32_t reserved;
 };
 
 struct HelloEngine {

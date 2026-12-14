@@ -214,6 +214,7 @@ pub struct Tokenizer {
     added_norm: Trie,
     special: Vec<bool>,
     token_ids: HashMap<String, u32>,
+    added_token_ids: HashMap<String, u32>,
 }
 
 /// Per-thread memo of piece → ids.
@@ -271,10 +272,12 @@ impl Tokenizer {
         let mut special = vec![false; max_id + 1];
         let mut added_raw = Trie::new();
         let mut added_norm = Trie::new();
+        let mut added_token_ids = HashMap::with_capacity(j.added_tokens.len());
         for t in &j.added_tokens {
             id_bytes[t.id as usize] = t.content.as_bytes().to_vec().into_boxed_slice();
             special[t.id as usize] = t.special;
             token_ids.insert(t.content.clone(), t.id);
+            added_token_ids.insert(t.content.clone(), t.id);
             if t.normalized {
                 added_norm.insert(t.content.as_bytes(), t.id);
             } else {
@@ -296,7 +299,7 @@ impl Tokenizer {
             let iab = *j.model.vocab.get(&ab).ok_or_else(|| format!("merge result {ab:?} not in vocab"))?;
             merges.entry(pair_key(ia, ib)).or_insert((rank as u32, iab));
         }
-        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids })
+        Ok(Tokenizer { merges, byte_ids, id_bytes, added_raw, added_norm, special, token_ids, added_token_ids })
     }
 
     pub fn vocab_size(&self) -> usize {
@@ -334,6 +337,105 @@ impl Tokenizer {
             self.added_norm.split(seg, &mut emit, &mut |id| out_cell.borrow_mut().push(id));
         };
         self.added_raw.split(text, &mut plain, &mut |id| out_cell.borrow_mut().push(id));
+    }
+
+    /// Encode `text` as plain literal text without matching any added/control tokens
+    /// (parity with DeepSeek-V4.1-Flash-1214 `tokenize_prompt`).
+    pub fn encode_literal_with(&self, text: &str, cache: &mut Cache, out: &mut Vec<u32>) {
+        if text.is_empty() {
+            return;
+        }
+        pretokenize(text, &mut |piece| self.bpe_piece(piece.as_bytes(), cache, out));
+    }
+
+    /// Parallel literal BPE encoding without added-token recognition.
+    pub fn encode_literal_parallel(&self, text: &str, threads: usize) -> Vec<u32> {
+        const CHUNK: usize = 1 << 16;
+        if text.is_empty() {
+            return Vec::new();
+        }
+        if text.len() < 2 * CHUNK || threads <= 1 {
+            let mut cache = Cache::default();
+            let mut out = Vec::with_capacity(text.len() / 3 + 16);
+            self.encode_literal_with(text, &mut cache, &mut out);
+            return out;
+        }
+        let target = (text.len() / threads).max(CHUNK);
+        let b = text.as_bytes();
+        let mut cuts = vec![0usize];
+        let mut pos = target;
+        while pos < b.len() {
+            let mut i = pos;
+            let mut found = None;
+            while i + 1 < b.len() {
+                if b[i] == 0x0A {
+                    let nb = b[i + 1];
+                    let ws = matches!(nb, 0x20 | 0x09 | 0x0A | 0x0D | 0x0B | 0x0C) || nb >= 0x80;
+                    if !ws {
+                        found = Some(i + 1);
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            match found {
+                Some(c) => {
+                    cuts.push(c);
+                    pos = c + target;
+                }
+                None => break,
+            }
+        }
+        cuts.push(b.len());
+        let mut parts: Vec<Vec<u32>> = vec![Vec::new(); cuts.len() - 1];
+        std::thread::scope(|sc| {
+            for (k, part) in parts.iter_mut().enumerate() {
+                let seg = &text[cuts[k]..cuts[k + 1]];
+                sc.spawn(move || {
+                    let mut cache = Cache::default();
+                    self.encode_literal_with(seg, &mut cache, part);
+                });
+            }
+        });
+        parts.concat()
+    }
+
+    /// Encode `text` honouring ONLY the explicit sorted, non-overlapping control-token byte spans.
+    /// Everything outside `spans` is encoded as literal BPE text, preventing special-token
+    /// injection in user input or tool outputs (DeepSeek-V4.1-Flash-1214 `tokenize_prompt`).
+    pub fn encode_with_spans(&self, text: &str, spans: &[(usize, usize)], threads: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity(text.len() / 3 + spans.len() + 16);
+        let mut cache = Cache::default();
+        let mut cursor = 0usize;
+        const PAR_MIN: usize = 1 << 17;
+        for &(start, end) in spans {
+            debug_assert!(start >= cursor && end >= start && end <= text.len());
+            if start > cursor {
+                let gap = &text[cursor..start];
+                if threads > 1 && gap.len() >= PAR_MIN {
+                    out.extend(self.encode_literal_parallel(gap, threads));
+                } else {
+                    self.encode_literal_with(gap, &mut cache, &mut out);
+                }
+            }
+            let tok = &text[start..end];
+            if let Some(&id) = self.added_token_ids.get(tok) {
+                out.push(id);
+            } else {
+                // Minimal synthetic test tokenizers may omit unused control tokens.
+                self.encode_literal_with(tok, &mut cache, &mut out);
+            }
+            cursor = end;
+        }
+        if cursor < text.len() {
+            let tail = &text[cursor..];
+            if threads > 1 && tail.len() >= PAR_MIN {
+                out.extend(self.encode_literal_parallel(tail, threads));
+            } else {
+                self.encode_literal_with(tail, &mut cache, &mut out);
+            }
+        }
+        out
     }
 
     /// Encode a long text on several threads. Cuts only where a piece boundary is certain:

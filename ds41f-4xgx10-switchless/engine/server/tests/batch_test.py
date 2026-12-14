@@ -60,6 +60,7 @@ def main():
     ap.add_argument('--socket', default='/tmp/dsgb10-engine.sock')
     ap.add_argument('--tokens', default='/data/dsgb10/golden/synth270k/tokens.npy')
     ap.add_argument('--slots', type=int, default=4, help="the server's --slots")
+    ap.add_argument('--end-early', action='store_true', help="also check an engine with DSGB10_END_EARLY=1")
     a = ap.parse_args()
     T = load_npy_i32(a.tokens)
     e = Mux(a.socket)
@@ -158,6 +159,25 @@ def main():
           'B %s after %d tokens, its tokens B\'s alone as far as they go' % (db['reason'], e.ntok(r_b)))
     check(dc['reason'] == 'stop' and e.recs[r_c]['ids'] == cref[:k + 1],
           'C stopped at its stop id %d: %d tokens (%s; alone it is at %d)' % (sid, e.ntok(r_c), dc['reason'], k))
+
+    if a.end_early:
+        print('Early DONE: a length-limited request finishes, then its session resumes while a peer decodes')
+        r_long = start('D', 61)
+        r_short = start('A', 62, max_new=64)
+        e.pump(lambda: e.finished(r_short))
+        short = e.recs[r_short]
+        check(not e.finished(r_long) and e.ntok(r_long) >= 2, 'short DONE arrived during peer decode')
+        check(short['done']['reason'] == 'length' and short['done']['completion'] == 64 and
+              short['ids'] == ref['A']['ids'][:64], 'early DONE preserves finish reason, usage and output')
+        follow = list(K['A']['prompt']) + short['ids'] + T[50000:50016]
+        r_next = e.start('A+ early', S0 + 62, follow, max_new=32, n_top=0)
+        e.pump(lambda: e.finished(r_next, r_long))
+        check(e.recs[r_next]['t_tok'] and e.recs[r_next]['t_tok'][0] < e.recs[r_long]['done']['t'],
+              'same-session follow-up started before the peer ended')
+        check(e.recs[r_next]['done']['cached'] >= len(K['A']['prompt']),
+              'same-session follow-up reused the committed prompt')
+        same('peer after early DONE', e.recs[r_long], ref['D'])
+        check(short['done']['completion'] == len(short['ids']), 'early DONE is followed by no more tokens')
 
     print('6. a kept session whose slot went to another continues from the store, beside another\'s turn')
     a2 = list(K['A']['prompt']) + list(ref['A']['ids']) + T[50000:50064]

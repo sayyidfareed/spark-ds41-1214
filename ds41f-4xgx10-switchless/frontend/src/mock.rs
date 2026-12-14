@@ -111,6 +111,9 @@ async fn connection(stream: UnixStream, cfg: MockConfig, sessions: Sessions) {
             Frame::Release { session_id } => {
                 sessions.lock().unwrap().remove(&session_id);
             }
+            Frame::SecureForget { req_id } => {
+                let _ = tx.send(Frame::SecureForgetAck { req_id, forgotten: 0 }.encode());
+            }
             f => {
                 eprintln!("mock engine: unexpected frame {f:?}");
                 break;
@@ -251,7 +254,12 @@ fn script(prompt: &str) -> Script {
         let (name, args) = rest.split_once(' ').unwrap_or((rest.trim(), "{}"));
         let args: Value = crate::pyjson::loads(args.trim()).unwrap_or(Value::Object(Default::default()));
         text.push_str("Calling the tool.");
-        text.push_str(&render_tool_calls(&[(Value::String(name.trim().to_string()), args)]));
+        let name = Value::String(name.trim().to_string());
+        let mut calls = vec![(name.clone(), args)];
+        if last_user.contains("MOCK_TWO_TOOLS ") {
+            calls.push((name, serde_json::json!({"path": "second-synthetic.txt"})));
+        }
+        text.push_str(&render_tool_calls(&calls));
     } else if last_user.contains("MOCK_LOOP") {
         text.push_str("Let me think about this again. ");
         endless = true;

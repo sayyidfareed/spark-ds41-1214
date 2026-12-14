@@ -1,0 +1,74 @@
+# spark-ds41-1214 — 4x NVIDIA DGX Spark / ASUS Ascent GX10 (200GbE RoCEv2 Switch)
+#
+# Copy to switch-4x.local.conf (gitignored) and set TOPOLOGY=switch in scripts/local.sh.
+# With TOPOLOGY=switch, ./start.sh enables DSGB10_RING_DIRECT=2 and DSGB10_RING_RSBAL=1 so every rank
+# reaches its opposite peer in a single hop across the switch and balances reduce-scatter across both PCI domains.
+#
+# In switched mode, every node uses the shared switch subnets (domain 0 on 10.20.0.x, domain 1 on 10.20.1.x).
+# Verify RDMA device names with `ibdev2netdev`.
+
+NEXT_DEV0=rocep1s0f0
+NEXT_DEV1=roceP2p1s0f0
+PREV_DEV0=rocep1s0f1
+PREV_DEV1=roceP2p1s0f1
+GID_INDEX=3
+
+BIN_DIR=~/spark-ds41-data/bin
+LOG_DIR=~/spark-ds41-data/logs
+SERVICE_DIR=~/spark-ds41-data/service
+RING_LOCK=~/spark-ds41-data/ring.lock
+
+# Rank 0 (head node)
+RANK0_NAME=spark-0
+RANK0_HOSTNAME=spark-0
+RANK0_NEXT_IP0=10.20.0.10
+RANK0_NEXT_IP1=10.20.1.10
+RANK0_PREV_IP0=10.20.0.10
+RANK0_PREV_IP1=10.20.1.10
+RANK0_WEIGHTS=~/spark-ds41-data/ranks/rank0/rank0.dsw
+RANK0_HASHMAP=~/spark-ds41-data/ranks/rank0/engram_hashmap.bin
+RANK0_ENGRAM=~/spark-ds41-data/ranks/rank0
+RANK0_ENGRAM_READ_BATCH=1
+RANK0_SPILL=~/spark-ds41-data/spill
+
+# Rank 1
+RANK1_NAME=spark-1
+RANK1_HOSTNAME=spark-1
+RANK1_SSH=spark-1
+RANK1_NEXT_IP0=10.20.0.11
+RANK1_NEXT_IP1=10.20.1.11
+RANK1_PREV_IP0=10.20.0.11
+RANK1_PREV_IP1=10.20.1.11
+RANK1_WEIGHTS=~/spark-ds41-data/ranks/rank1/rank1.dsw
+RANK1_HASHMAP=~/spark-ds41-data/ranks/rank1/engram_hashmap.bin
+RANK1_ENGRAM=~/spark-ds41-data/ranks/rank1
+RANK1_ENGRAM_READ_BATCH=1
+RANK1_SPILL=~/spark-ds41-data/spill
+
+# Rank 2
+RANK2_NAME=spark-2
+RANK2_HOSTNAME=spark-2
+RANK2_SSH=spark-2
+RANK2_NEXT_IP0=10.20.0.12
+RANK2_NEXT_IP1=10.20.1.12
+RANK2_PREV_IP0=10.20.0.12
+RANK2_PREV_IP1=10.20.1.12
+RANK2_WEIGHTS=~/spark-ds41-data/ranks/rank2/rank2.dsw
+RANK2_HASHMAP=~/spark-ds41-data/ranks/rank2/engram_hashmap.bin
+RANK2_ENGRAM=~/spark-ds41-data/ranks/rank2
+RANK2_ENGRAM_READ_BATCH=1
+RANK2_SPILL=~/spark-ds41-data/spill
+
+# Rank 3
+RANK3_NAME=spark-3
+RANK3_HOSTNAME=spark-3
+RANK3_SSH=spark-3
+RANK3_NEXT_IP0=10.20.0.13
+RANK3_NEXT_IP1=10.20.1.13
+RANK3_PREV_IP0=10.20.0.13
+RANK3_PREV_IP1=10.20.1.13
+RANK3_WEIGHTS=~/spark-ds41-data/ranks/rank3/rank3.dsw
+RANK3_HASHMAP=~/spark-ds41-data/ranks/rank3/engram_hashmap.bin
+RANK3_ENGRAM=~/spark-ds41-data/ranks/rank3
+RANK3_ENGRAM_READ_BATCH=1
+RANK3_SPILL=~/spark-ds41-data/spill

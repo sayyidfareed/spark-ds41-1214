@@ -11,13 +11,18 @@
 namespace srv {
 
 struct ServeOptions {
+  std::string durable_image_dir, durable_image_namespace;
+  size_t durable_image_bytes = 0;
   std::string socket;              // the front-end's socket (mode 0600)
+  std::string secure_socket;       // optional dedicated secure front-end socket (mode 0600)
   int max_ctx = 65536;             // prompt + output positions per request
   int prefill_rows = 4096;         // rows per prefill chunk
   int small_rows = 8;              // a remainder of at most this many rows runs as one step (graphs)
+  bool keep_early_snapshot = false;  // reserve one early window for forks of long text histories
   int snap_every = 1024;           // a window snapshot every this many positions (exact reuse)
   bool snap_thin = true;           // keep them dense near a session's end only (serve.cpp keep_snap); false
                                    // (--snap-all): every one kept
+  size_t max_retained_session_bytes = SIZE_MAX;  // optional additional ceiling between requests
   size_t budget = 12ull << 30;     // --session-gib: at most this much of the store's pool (main.cpp reserves
                                    // it, model.h state_reserve) holds sessions' saved state; LRU eviction
   bool ced = true;                 // CED prefill (docs/ced.md) for turns of at least 128 new positions

@@ -1,0 +1,64 @@
+# spark-ds41-1214 local cluster configuration
+# Copy to scripts/local.sh (gitignored) and customize for your 4x DGX Spark cluster.
+
+# --- Topology & Fleet ---
+# "ring"   = switchless 4-Spark 200GbE QSFP56 RoCEv2 ring (default)
+# "switch" = 4-Spark 200GbE RoCEv2 switch (enables DSGB10_RING_DIRECT=2 + DSGB10_RING_RSBAL=1)
+TOPOLOGY=ring
+
+# Fleet file describing all 4 nodes, RoCE devices/IPs, and per-rank paths
+FLEET_CONF="$REPO_ROOT/ds41f-4xgx10-switchless/fleet/ring-4x.local.conf"
+
+# Base data directory on rank 0 (raw downloads, staged binaries, vision pack, API key)
+DATA_DIR="$HOME/spark-ds41-data"
+
+# --- Model Source ---
+# "official" = deepseek-ai/DeepSeek-V4.1-Flash-1214 (default)
+# "derisked" = Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8 (alpha=4.0 DWM, zero SFT)
+MODEL_SOURCE=official
+MODEL_REPO_OFFICIAL="deepseek-ai/DeepSeek-V4.1-Flash-1214"
+MODEL_REPO_DERISKED="Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8"
+
+# Served model name reported by /v1/models (OpenAI & Anthropic endpoints)
+MODEL_NAME="deepseek-v4.1-flash-1214"
+
+# --- Network & Auth (Ordinary Endpoint) ---
+# Specific IPv4 address(es) separated by spaces or commas (never 0.0.0.0)
+LISTEN_ADDR="127.0.0.1"
+PORT=8888
+API_KEY_FILE="$DATA_DIR/api-key"
+
+# --- Decoding & Context Defaults ---
+# --encoding 1214 enables DeepSeek-V4.1-Flash-1214 control-token span protection
+ENCODING="1214"
+THINKING=1          # 1 = thinking on by default; 0 = off unless requested
+EFFORT=100          # default reasoning effort (50=low, 75=high, 100=max)
+TOP_P="1.0"
+MAX_TOKENS=65536
+MAX_CTX=1048576     # up to 1048576 (1M) with native sparse attention + KV spill
+SLOTS=16
+BIG_SLOTS=6
+SESSION_GIB=8       # live GPU/RAM session tier per rank
+DISK_GIB=16         # NVMe KV spill tier per rank
+KEEP_GIB=4          # sessions persisted across restarts
+
+# --- Optional Lossless Engine Speedups ---
+ENABLE_GSAMPLE=0          # 1 = DSGB10_GSAMPLE=1 (coupled Gumbel-max sampler for non-greedy requests)
+ENABLE_COPY=0             # 1 = DSGB10_COPY=1 + --prediction (copy-drafts for predicted outputs / file edits)
+ENABLE_ENGRAM_PREFAULT=0  # 1 = --engram-prefault (pre-warm Engram page cache; ensure >=10 GiB headroom)
+
+# --- Optional Multimodal Vision Sidecar (images + video frames) ---
+ENABLE_VISION=1
+VISION_HOST="127.0.0.1"
+VISION_PORT=18950
+# Vision runtime: "host" (python3 with torch/safetensors/PIL) or "docker" (VISION_DOCKER_IMAGE)
+VISION_MODE="host"
+VISION_PYTHON="python3"
+VISION_DOCKER_IMAGE="nvcr.io/nvidia/pytorch:25.09-py3"
+
+# --- Optional Isolated Zero-Retention Secure Listener (docs/secure-mode.md) ---
+ENABLE_SECURE=0
+SECURE_LISTEN_ADDR="127.0.0.1"
+SECURE_PORT=8889
+# Generate with: printf '%s' "$SECRET" | sha256sum | awk '{print $1}' > "$SECURE_KEY_SHA256_FILE" && chmod 600 "$SECURE_KEY_SHA256_FILE"
+SECURE_KEY_SHA256_FILE="$DATA_DIR/secure-key.sha256"

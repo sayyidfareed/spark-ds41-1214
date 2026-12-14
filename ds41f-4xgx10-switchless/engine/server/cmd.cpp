@@ -2,28 +2,25 @@
 #include <cstdlib>
 #include "dspark/dspark.h"
 #include "server/cmd.h"
-
+#include "server/durable_cmd.h"
 #include <pthread.h>
 #include <sched.h>
 #include <unistd.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
 #include <deque>
 #include <string>
-
 #include <cuda_profiler_api.h>
 #include <cuda_runtime.h>
-
 #include "common/check.h"
 #include "model/nvtx.h"
 #include "model/spec_batch.h"
 #include "server/copy.h"
 
 namespace srv {
-
 std::vector<double> g_t_wait, g_t_late, g_t_launch;
 
 // ---- copy drafts (server/copy.h) --------------------------------------------------------------------
@@ -46,17 +43,31 @@ void set_prediction(int slot, const int32_t* t, int n) {
   g_pred[slot].assign(t, t + std::max(0, n));
 }
 
+void run_secure_clear_slots(model::Model& m, comm::Ring& ring, uint32_t slot_mask) {
+  const int ns = m.slots();
+  for (int s = 0; s < ns && s < 32; ++s) {
+    if ((slot_mask & (1u << s)) == 0) continue;
+    m.secure_clear_slot(s);
+    if (s < model::kMaxSlots) {
+      g_corpus[s].secure_clear();
+      if (!g_pred[s].empty()) explicit_bzero(g_pred[s].data(), g_pred[s].size() * sizeof(int32_t));
+      g_pred[s].clear();
+    }
+  }
+  uint8_t ack = 1;
+  uint8_t all[4] = {};
+  ring.allgather_host(&ack, all, 1);
+}
+
 double now_s() {
   return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-
 void pin_self(int cpu) {
   cpu_set_t set;
   CPU_ZERO(&set);
   CPU_SET(cpu, &set);
   pthread_setaffinity_np(pthread_self(), sizeof set, &set);
 }
-
 Watchdog::Watchdog(int timeout_s, comm::Ring& ring) {
   th = std::thread([this, timeout_s, &ring] {
     while (!stop) {
@@ -70,7 +81,6 @@ Watchdog::Watchdog(int timeout_s, comm::Ring& ring) {
     }
   });
 }
-
 Watchdog::~Watchdog() {
   stop = true;
   th.join();
@@ -78,7 +88,10 @@ Watchdog::~Watchdog() {
 
 void apply_state(model::Model& m, const StateOp& o) {
   switch (o.op) {
-    case kStSave: m.state_save(o.h, o.a, o.b); break;
+    case kStSave:
+      // Each rank may have fit a different number of pages. The active slot supplies the whole prefix.
+      m.state_save(o.h, std::min(o.a, m.state_info(o.h).saved), o.b);
+      break;
     case kStSnapEnd: m.state_snap_end(o.h, o.a); break;
     case kStLoad: m.state_load(o.h, o.a); break;
     case kStRestore: m.state_restore(o.h, o.a); break;
@@ -89,10 +102,19 @@ void apply_state(model::Model& m, const StateOp& o) {
     case kStDropSnap: m.state_drop_snap(o.h, o.a); break;
     case kStSnap: m.state_snap(o.h, o.a); break;
     case kStSpill: m.state_spill(o.h); break;
-    case kStUnspill: m.state_unspill(o.h); break;
+    case kStUnspill: m.state_unspill(o.h, o.a, o.b); break;
     case kStKeep: m.state_keep((uint64_t)(uint32_t)o.a | (uint64_t)(uint32_t)o.b << 32); break;
+    case kStMarkOrdinaryDurable: m.state_mark_ordinary_durable(o.h); break;
+    case kStMarkSecure: m.state_mark_secure(o.h); break;
+    case kStMarkRamOnly: m.state_mark_ram_only(o.h); break;
     default: die("state: unknown operation %d", o.op);
   }
+}
+
+bool run_durable(model::Model& m, comm::Ring& ring, const Cmd& c, durable::LoadVotes* refusals) {
+  return durable::run(m, ring, c.op, c.handle, c.durable_generation, c.pos0,
+                      (c.durable_flags & kDurableEncoderOnly) != 0,
+                      (c.durable_flags & kDurableLoadDiagnostics) != 0, refusals);
 }
 
 void apply_ops(model::Model& m, const Cmd& c) {
@@ -1121,6 +1143,18 @@ void follow(model::Model& m, comm::Ring& ring, Watchdog& wd, int rank) {
       wd.started = now_s();
       m.wait(run_rows(m, c));
       wd.started = 0;
+    } else if (c.op == kCmdVerifyUnspill) {
+      verify_unspill(m, ring, c.handle);
+    } else if (c.op == kCmdStageTextCheckpoint) {
+      stage_text_checkpoint(m, ring, c);
+    } else if (c.op == kCmdTextCheckpoint) {
+      text_checkpoint_ready(m, ring, c);
+    } else if (c.op == kCmdDurablePrune) {
+      (void)run_durable_prune(m, ring, c, rank);
+    } else if (c.op == kCmdDurableSave || c.op == kCmdDurableLoad || c.op == kCmdDurableDrop) {
+      (void)run_durable(m, ring, c);
+    } else if (c.op == kCmdSecureClearSlots) {
+      run_secure_clear_slots(m, ring, c.flags);
     } else if (c.op != kCmdState) {
       die("rank %d: unknown command %d", rank, c.op);
     }

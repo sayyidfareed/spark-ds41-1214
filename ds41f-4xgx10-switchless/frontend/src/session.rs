@@ -21,17 +21,39 @@ const MIN_SHARED: usize = 64;
 /// A request continues a session in place when the shared text reaches this close to the end of
 /// the session's prompt; the encoding may rewrite the tail of the prompt (`<think>` → `</think>`).
 const PROMPT_SLACK: usize = 16;
+/// Single-turn fork sessions at or below this token length are treated as short one-shots and
+/// capped per shared 1024-aligned prefix bucket so batch floods cannot flush active long chats
+/// from either `SessionTable` or `dsgb10_rank` RAM/NVMe.
+const SHORT_ONESHOT_MAX_TOKENS: usize = 16_384;
+/// Idle short one-shots kept per `(snap_len, prefix_hash)` template bucket (`snap_len >= 1024`).
+const MAX_SIBLING_ONESHOTS: usize = 4;
+/// Idle age beyond which long sessions demote to tier 0 for overflow eviction.
+const LONG_PROTECT_AGE_S: u64 = 6 * 3600;
 
 struct Session {
     text: String,
     ids: Vec<u32>,
     /// ends[i] = byte length of the text of ids[..=i]
     ends: Vec<usize>,
+    /// Present for 1214 span-protected sessions: sorted, non-overlapping byte spans of authorized
+    /// control tokens within `text`. `None` for legacy v4.1/1017 sessions.
+    special_spans: Option<Vec<(usize, usize)>>,
     prompt_len: usize,
+    /// The response still owns the transcript, which it records even on client disconnect.
     busy: bool,
+    /// A cancelled response may record its transcript before the engine stops using the state.
+    pending: bool,
+    dependents: usize,
+    retired: bool,
     last_used: u64,
     /// Unix time of its last request: a saved table leaves out what is older than its limit.
     t_used: u64,
+    /// Completed turns in this session (`1` = single-turn one-shot; `>=2` = continued chat or loaded).
+    turns: u32,
+    /// 1024-aligned prefix length matched when this session was forked (`0` if unshared / < 1024).
+    fork_snap: usize,
+    /// FNV-1a hash of the first `fork_snap` token ids (0 when `fork_snap == 0`).
+    fork_hash: u64,
 }
 
 pub struct Plan {
@@ -85,6 +107,36 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     i
 }
 
+/// Longest shared byte prefix where BOTH bytes and special-token spans agree identically.
+fn common_prefix_with_spans(a: &[u8], b: &[u8], sa: &[(usize, usize)], sb: &[(usize, usize)]) -> usize {
+    let mut shared = common_prefix(a, b);
+    let (mut ia, mut ib) = (0usize, 0usize);
+    loop {
+        let pa = sa.get(ia).copied().filter(|&(start, _)| start < shared);
+        let pb = sb.get(ib).copied().filter(|&(start, _)| start < shared);
+        match (pa, pb) {
+            (None, None) => break,
+            (Some((a0, a1)), Some((b0, b1))) if a0 == b0 && a1 == b1 && a1 <= shared => {
+                ia += 1;
+                ib += 1;
+            }
+            (Some((a0, _)), Some((b0, _))) => {
+                shared = shared.min(a0.min(b0));
+                break;
+            }
+            (Some((a0, _)), None) => {
+                shared = shared.min(a0);
+                break;
+            }
+            (None, Some((b0, _))) => {
+                shared = shared.min(b0);
+                break;
+            }
+        }
+    }
+    shared
+}
+
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -93,6 +145,16 @@ const TABLE_MAGIC: &[u8; 8] = b"DSFT0001";
 
 fn fnv(b: &[u8]) -> u64 {
     b.iter().fold(1469598103934665603u64, |h, &x| (h ^ x as u64).wrapping_mul(1099511628211))
+}
+
+fn fnv_ids(ids: &[u32]) -> u64 {
+    let mut h = 1469598103934665603u64;
+    for &id in ids {
+        for x in id.to_le_bytes() {
+            h = (h ^ x as u64).wrapping_mul(1099511628211);
+        }
+    }
+    h
 }
 
 /// The directory is ours and nobody else's (made 0700 if it was ours but open to others).
@@ -146,7 +208,7 @@ impl SessionTable {
         let now = unix_now();
         let (mut body, mut n) = (Vec::new(), 0u64);
         for (&id, s) in &self.sessions {
-            if s.busy || now.saturating_sub(s.t_used) > max_age_s {
+            if s.busy || s.pending || s.retired || now.saturating_sub(s.t_used) > max_age_s {
                 continue;
             }
             n += 1;
@@ -243,7 +305,7 @@ impl SessionTable {
             if at != text.len() || tok.decode_bytes(&ids) != text.as_bytes() {
                 continue; // another tokenizer's ids
             }
-            got.insert(id, Session { text: text.to_string(), ids, ends, prompt_len, busy: false, last_used, t_used });
+            got.insert(id, Session { text: text.to_string(), ids, ends, special_spans: None, prompt_len, busy: false, pending: false, dependents: 0, retired: false, last_used, t_used, turns: 2, fork_snap: 0, fork_hash: 0 });
         }
         if r.at != body.len() {
             return Err("a bad body".into());
@@ -256,24 +318,54 @@ impl SessionTable {
         Ok(k)
     }
 
+    /// Retained non-retired session transcripts `(text, last_used)` for matching historical
+    /// `CacheRender::Tail` effort hints without copying session text.
+    pub(crate) fn tail_candidates(&self) -> Vec<(&str, u64)> {
+        self.sessions
+            .values()
+            .filter(|s| !s.retired && !s.text.is_empty())
+            .map(|s| (s.text.as_str(), s.last_used))
+            .collect()
+    }
+
     fn new_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         id
     }
 
-    /// Choose the session and the token ids for a prompt. The chosen session is busy until
-    /// `finish` or `abandon`. Returns the plan and the sessions to RELEASE on the engine.
+    /// Reserve a destination and pin its fork base until the engine reaches a terminal event
+    /// (or submission fails). Returns the plan and the sessions to RELEASE on the engine.
     pub fn plan(&mut self, text: &str, tok: &Tokenizer, threads: usize) -> (Plan, Vec<u64>) {
+        self.plan_with_spans(text, None, tok, threads)
+    }
+
+    /// Span-aware variant of `plan`: when `special_spans` is `Some`, matches only span-protected
+    /// sessions whose bytes AND control-token spans agree, and tokenizes the tail with
+    /// `Tokenizer::encode_with_spans` (DeepSeek-V4.1-Flash-1214 `tokenize_prompt`).
+    pub fn plan_with_spans(
+        &mut self,
+        text: &str,
+        special_spans: Option<&[(usize, usize)]>,
+        tok: &Tokenizer,
+        threads: usize,
+    ) -> (Plan, Vec<u64>) {
         self.clock += 1;
-        let mut top: Option<(u64, usize)> = None;
+        let mut top: Option<(u64, usize, u64)> = None;
         for (&id, s) in &self.sessions {
-            let n = common_prefix(text.as_bytes(), s.text.as_bytes());
-            if n > 0 && top.map_or(true, |(_, bn)| n > bn) {
-                top = Some((id, n));
+            if s.retired {
+                continue;
+            }
+            let n = match (special_spans, s.special_spans.as_deref()) {
+                (Some(na), Some(sb)) => common_prefix_with_spans(text.as_bytes(), s.text.as_bytes(), na, sb),
+                (None, None) => common_prefix(text.as_bytes(), s.text.as_bytes()),
+                _ => continue,
+            };
+            if n > 0 && top.map_or(true, |(_, bn, bu)| n > bn || (n == bn && s.last_used > bu)) {
+                top = Some((id, n, s.last_used));
             }
         }
-        let best = top.filter(|&(_, n)| n >= MIN_SHARED);
+        let best = top.filter(|&(_, n, _)| n >= MIN_SHARED).map(|(id, n, _)| (id, n));
         let (mut plan, cut) = match best {
             None => (Plan { session_id: self.new_id(), base_session_id: 0, reused: 0, ids: Vec::new(), matched: 0, shared: 0, common: 0 }, 0),
             Some((sid, mut shared)) => {
@@ -282,22 +374,37 @@ impl SessionTable {
                 }
                 let s = &self.sessions[&sid];
                 // The last cut point within the shared text that is a token boundary of the session
-                // and an edge of an added token in the new text.
+                // and an edge of a control/added token in the new text.
                 let mut cut = (0, 0); // (byte position, ids before it)
-                for (a, e) in tok.added_spans(text) {
-                    if a > shared {
-                        break;
+                if let Some(spans) = special_spans {
+                    for &(a, e) in spans {
+                        if a > shared {
+                            break;
+                        }
+                        for p in [a, e] {
+                            if p <= shared && p > cut.0 {
+                                if let Ok(k) = s.ends.binary_search(&p) {
+                                    cut = (p, k + 1);
+                                }
+                            }
+                        }
                     }
-                    for p in [a, e] {
-                        if p <= shared && p > cut.0 {
-                            if let Ok(k) = s.ends.binary_search(&p) {
-                                cut = (p, k + 1);
+                } else {
+                    for (a, e) in tok.added_spans(text) {
+                        if a > shared {
+                            break;
+                        }
+                        for p in [a, e] {
+                            if p <= shared && p > cut.0 {
+                                if let Ok(k) = s.ends.binary_search(&p) {
+                                    cut = (p, k + 1);
+                                }
                             }
                         }
                     }
                 }
                 let ids = s.ids[..cut.1].to_vec();
-                let in_place = !s.busy && shared + PROMPT_SLACK >= s.prompt_len;
+                let in_place = !s.busy && !s.pending && s.dependents == 0 && shared + PROMPT_SLACK >= s.prompt_len;
                 let plan = if in_place {
                     Plan { session_id: sid, base_session_id: 0, reused: cut.1, ids, matched: 0, shared: 0, common: 0 }
                 } else {
@@ -306,38 +413,97 @@ impl SessionTable {
                 (plan, cut.0)
             }
         };
-        plan.ids.extend(tok.encode_parallel(&text[cut..], threads));
-        if let Some((sid, n)) = top {
+        if let Some(spans) = special_spans {
+            let tail_spans: Vec<(usize, usize)> = spans
+                .iter()
+                .filter(|&&(a, _)| a >= cut)
+                .map(|&(a, e)| (a - cut, e - cut))
+                .collect();
+            plan.ids.extend(tok.encode_with_spans(&text[cut..], &tail_spans, threads));
+        } else {
+            plan.ids.extend(tok.encode_parallel(&text[cut..], threads));
+        }
+        if let Some((sid, n, _)) = top {
             plan.matched = sid;
             plan.shared = n;
             let s = &self.sessions[&sid].ids;
             plan.common = s.iter().zip(&plan.ids).take_while(|(a, b)| a == b).count();
         }
         let clock = self.clock;
+        let now = unix_now();
+        if let Some(base) = self.sessions.get_mut(&plan.base_session_id) {
+            base.dependents += 1;
+            if plan.common >= 1024 {
+                base.last_used = clock;
+                base.t_used = now;
+            }
+        }
+        let (fork_snap, fork_hash) = if plan.base_session_id != 0 && plan.common >= 1024 {
+            let snap = plan.common & !1023;
+            (snap, fnv_ids(&plan.ids[..snap]))
+        } else {
+            (0, 0)
+        };
         let s = self.sessions.entry(plan.session_id).or_insert_with(|| Session {
             text: String::new(),
             ids: Vec::new(),
             ends: Vec::new(),
+            special_spans: special_spans.map(|_| Vec::new()),
             prompt_len: 0,
             busy: false,
+            pending: false,
+            dependents: 0,
+            retired: false,
             last_used: clock,
             t_used: 0,
+            turns: 0,
+            fork_snap,
+            fork_hash,
         });
         s.busy = true;
+        s.pending = true;
         s.last_used = clock;
-        s.t_used = unix_now();
+        s.t_used = now;
         let released = self.evict(plan.session_id);
         (plan, released)
     }
 
     /// Record what the session holds after a request: the prompt and the generated ids.
-    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) {
-        let Some(s) = self.sessions.get_mut(&session_id) else { return };
+    pub fn finish(&mut self, session_id: u64, prompt_text: &str, prompt_ids: &[u32], generated: &[u32], tok: &Tokenizer) -> Vec<u64> {
+        self.finish_with_spans(session_id, prompt_text, None, prompt_ids, generated, tok)
+    }
+
+    /// Span-aware variant of `finish`: records prompt control spans plus any generated control
+    /// tokens (`</think>`, `｜DSML｜`, EOS, and the 8 grounding markers) so follow-up turns match
+    /// both text bytes and special spans identically.
+    pub fn finish_with_spans(
+        &mut self,
+        session_id: u64,
+        prompt_text: &str,
+        prompt_spans: Option<&[(usize, usize)]>,
+        prompt_ids: &[u32],
+        generated: &[u32],
+        tok: &Tokenizer,
+    ) -> Vec<u64> {
+        let Some(s) = self.sessions.get_mut(&session_id).filter(|s| !s.retired) else {
+            return Vec::new();
+        };
         let gen_bytes = tok.decode_bytes(generated);
         let mut text = prompt_text.to_string();
         let mut ids = prompt_ids.to_vec();
+        let mut spans = prompt_spans.map(|sp| sp.to_vec());
         // Generated text that is not valid UTF-8 cannot come back verbatim; keep the prompt only.
         if let Ok(g) = std::str::from_utf8(&gen_bytes) {
+            if let Some(ref mut sp) = spans {
+                let mut off = prompt_text.len();
+                for &id in generated {
+                    let tb = tok.token_bytes(id);
+                    if crate::encoding::is_generated_special_token(tb) {
+                        sp.push((off, off + tb.len()));
+                    }
+                    off += tb.len();
+                }
+            }
             text.push_str(g);
             ids.extend_from_slice(generated);
         }
@@ -351,25 +517,108 @@ impl SessionTable {
         s.text = text;
         s.ids = ids;
         s.ends = ends;
+        s.special_spans = spans;
         s.prompt_len = prompt_text.len();
+        s.turns = s.turns.saturating_add(1);
         s.busy = false;
+        self.evict(0)
     }
 
-    /// The request failed: forget the session (the engine's copy is in an unknown state; the
-    /// caller releases it).
-    pub fn abandon(&mut self, session_id: u64) {
-        self.sessions.remove(&session_id);
+    /// Stop matching a failed response while keeping any in-flight request or fork pinned.
+    pub(crate) fn retire(&mut self, session_id: u64) -> Vec<u64> {
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            s.retired = true;
+            if !s.pending && s.dependents == 0 {
+                self.sessions.remove(&session_id);
+                return vec![session_id];
+            }
+        }
+        Vec::new()
     }
 
-    /// Drop least recently used idle sessions over the limits; returns their ids.
+    /// Complete engine ownership independently of the client reading its output. A failed
+    /// destination stops matching immediately, but its engine state can still serve older
+    /// fork requests that already selected it.
+    pub fn terminal(&mut self, session_id: u64, base_session_id: u64, failed: bool) -> Vec<u64> {
+        let mut released = Vec::new();
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            s.pending = false;
+            if failed || s.retired {
+                released.extend(self.retire(session_id));
+            }
+        }
+        if let Some(base) = self.sessions.get_mut(&base_session_id) {
+            base.dependents -= 1;
+            if base.retired && !base.pending && base.dependents == 0 {
+                self.sessions.remove(&base_session_id);
+                released.push(base_session_id);
+            }
+        }
+        released.extend(self.evict(0));
+        released
+    }
+
+    /// Drop excess short one-shot sibling forks and least-valuable idle sessions over the limits;
+    /// returns their ids so the engine releases their RAM and NVMe spill state promptly.
     fn evict(&mut self, keep: u64) -> Vec<u64> {
         let mut out = Vec::new();
+        let protect = self.max_sessions >= 16;
+        if protect {
+            // Phase 1: cap idle single-turn short sessions (<=16K tokens, never continued in place)
+            // per 1024-aligned shared prefix bucket so high-volume one-shot batch workloads keep
+            // warm template snapshots in RAM without filling the table or evicting long chats.
+            let mut buckets: HashMap<(usize, u64), Vec<(u64, u64)>> = HashMap::new();
+            for (&id, s) in &self.sessions {
+                if id == keep || s.busy || s.pending || s.dependents != 0 || s.retired {
+                    continue;
+                }
+                if s.turns == 1 && s.fork_snap >= 1024 && s.ids.len() <= SHORT_ONESHOT_MAX_TOKENS {
+                    buckets.entry((s.fork_snap, s.fork_hash)).or_default().push((s.last_used, id));
+                }
+            }
+            let mut excess = Vec::new();
+            for (_, mut items) in buckets {
+                if items.len() > MAX_SIBLING_ONESHOTS {
+                    items.sort_unstable();
+                    for &(_, id) in &items[..items.len() - MAX_SIBLING_ONESHOTS] {
+                        excess.push(id);
+                    }
+                }
+            }
+            excess.sort_unstable();
+            for id in excess {
+                if self.sessions.remove(&id).is_some() {
+                    out.push(id);
+                }
+            }
+        }
+        let now = unix_now();
         loop {
             let total: usize = self.sessions.values().map(|s| s.ids.len()).sum();
             if self.sessions.len() <= self.max_sessions && total <= self.max_tokens {
                 return out;
             }
-            let victim = self.sessions.iter().filter(|(&id, s)| id != keep && !s.busy).min_by_key(|(_, s)| s.last_used).map(|(&id, _)| id);
+            let victim = self
+                .sessions
+                .iter()
+                .filter(|(&id, s)| id != keep && !s.busy && !s.pending && s.dependents == 0)
+                .min_by_key(|(&id, s)| {
+                    if !protect {
+                        return (0u8, s.last_used, id);
+                    }
+                    let age = now.saturating_sub(s.t_used);
+                    let tier: u8 = if age > LONG_PROTECT_AGE_S {
+                        0
+                    } else if s.ids.len() >= 65_536 {
+                        2
+                    } else if s.ids.len() >= 16_384 {
+                        1
+                    } else {
+                        0
+                    };
+                    (tier, s.last_used, id)
+                })
+                .map(|(&id, _)| id);
             match victim {
                 Some(id) => {
                     self.sessions.remove(&id);
@@ -382,6 +631,62 @@ impl SessionTable {
 
     pub fn len(&self) -> usize {
         self.sessions.len()
+    }
+
+    pub fn total_tokens(&self) -> usize {
+        self.sessions.values().map(|s| s.ids.len()).sum()
+    }
+}
+
+
+/// Bounded in-memory ordinary-only transcript history for `CacheRender::Tail` on image chats.
+/// Never populated in secure mode and never persisted to disk.
+pub(crate) struct ImageTailTable {
+    entries: Vec<(String, u64)>,
+    clock: u64,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl ImageTailTable {
+    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self { entries: Vec::new(), clock: 0, max_entries, max_bytes }
+    }
+
+    pub(crate) fn record(&mut self, prompt_text: &str, generated: &[u32], tok: &Tokenizer) {
+        if self.max_entries == 0 || self.max_bytes == 0 || prompt_text.is_empty() {
+            return;
+        }
+        let gen_bytes = tok.decode_bytes(generated);
+        let mut text = prompt_text.to_string();
+        if let Ok(g) = std::str::from_utf8(&gen_bytes) {
+            text.push_str(g);
+        }
+        if text.len() > self.max_bytes {
+            return;
+        }
+        self.clock += 1;
+        let clock = self.clock;
+        // Replace an earlier turn of the same growing conversation instead of filling the table.
+        if let Some(pos) = self.entries.iter().position(|(prev, _)| text.starts_with(prev.as_str())) {
+            self.entries[pos] = (text, clock);
+        } else {
+            self.entries.push((text, clock));
+        }
+        loop {
+            let total: usize = self.entries.iter().map(|(t, _)| t.len()).sum();
+            if self.entries.len() <= self.max_entries && total <= self.max_bytes {
+                break;
+            }
+            let Some((oldest, _)) = self.entries.iter().enumerate().min_by_key(|(_, (_, c))| *c) else {
+                break;
+            };
+            self.entries.swap_remove(oldest);
+        }
+    }
+
+    pub(crate) fn candidates(&self) -> Vec<(&str, u64)> {
+        self.entries.iter().map(|(t, c)| (t.as_str(), *c)).collect()
     }
 }
 
@@ -402,6 +707,7 @@ mod tests {
         // the model spelled "Hi there" in single letters, which BPE would never produce
         let mut gen: Vec<u32> = "Hi there".chars().map(|c| tok.encode(&c.to_string())[0]).collect();
         gen.push(tok.token_id("<｜end▁of▁sentence｜>").unwrap());
+        t.terminal(plan.session_id, plan.base_session_id, false);
         t.finish(plan.session_id, &p1, &plan.ids, &gen, &tok);
         let p2 = format!("{p1}Hi there<｜end▁of▁sentence｜><｜User｜>next<｜Assistant｜></think>");
         let (plan2, _) = t.plan(&p2, &tok, 1);
@@ -432,6 +738,7 @@ mod tests {
         let a = conv("09:14:08 AM", "fix the build");
         let (pa, _) = t.plan(&a, &tok, 1);
         assert_eq!(pa.describe(a.len()), format!("session {}, new: no session shares a byte", pa.session_id));
+        t.terminal(pa.session_id, pa.base_session_id, false);
         t.finish(pa.session_id, &a, &pa.ids, &tok.encode("Done."), &tok);
         // another conversation, a minute later: a fork of the first, which has every id before the time
         let b = conv("09:15:31 AM", "write the tests");
@@ -443,11 +750,13 @@ mod tests {
         let d = pb.describe(b.len());
         assert!(d.starts_with(&format!("session {}, a fork of {}: it shares ", pb.session_id, pa.session_id)), "{d}");
         assert!(d.ends_with(&format!("of {} bytes, {} ids in common", b.len(), pb.common)), "{d}");
+        t.terminal(pb.session_id, pb.base_session_id, false);
         // the next turn of the first: in place
         let a2 = format!("{a}Done.<｜end▁of▁sentence｜><｜User｜>thanks<｜Assistant｜></think>");
         let (pa2, _) = t.plan(&a2, &tok, 1);
         assert_eq!(pa2.session_id, pa.session_id);
         assert!(pa2.describe(a2.len()).starts_with(&format!("session {} in place: it shares ", pa.session_id)));
+        t.terminal(pa2.session_id, pa2.base_session_id, false);
         t.finish(pa2.session_id, &a2, &pa2.ids, &tok.encode("Sure."), &tok);
         // a prompt that shares only the BOS and a few bytes: a new session, which names no base
         let c = "<｜begin▁of▁sentence｜><｜User｜>hi<｜Assistant｜></think>";
@@ -471,6 +780,7 @@ mod tests {
         let p1 = "<｜begin▁of▁sentence｜><｜System｜>You are a careful assistant who answers briefly and well.<｜User｜>hello<｜Assistant｜></think>";
         let (plan, _) = t.plan(p1, &tok, 1);
         let gen = tok.encode("Hi there.");
+        t.terminal(plan.session_id, plan.base_session_id, false);
         t.finish(plan.session_id, p1, &plan.ids, &gen, &tok);
         let (busy, _) = t.plan("<｜begin▁of▁sentence｜><｜System｜>Another conversation, still in its request, which is not saved.", &tok, 1);
         let repo = dir.join("repo");
@@ -514,5 +824,89 @@ mod tests {
         t.sessions.get_mut(&plan.session_id).unwrap().t_used = 1;
         assert_eq!(t.save(&path, 3600), Ok(0));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn oneshot_sibling_batch_caps_and_protects_long_chat() {
+        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let mut t = SessionTable::new(32, 4 << 20);
+        let gen = tok.encode("ok.");
+
+        // 1. Seed a long 70K-token active chat (tier 2) and finish 2 turns on it.
+        let long_body = "alpha beta gamma delta epsilon zeta eta theta ".repeat(7500);
+        let long_p1 = format!("<｜begin▁of▁sentence｜><｜System｜>Primary agent session.<｜User｜>{long_body}<｜Assistant｜></think>");
+        let (pl, _) = t.plan(&long_p1, &tok, 1);
+        assert!(pl.ids.len() >= 65_536, "expected >=65536 tokens, got {}", pl.ids.len());
+        t.terminal(pl.session_id, pl.base_session_id, false);
+        t.finish(pl.session_id, &long_p1, &pl.ids, &gen, &tok);
+        let long_id = pl.session_id;
+
+        // 2. Seed a multi-turn short chat (<16K) on template T1 and continue it in place (turns == 2).
+        let sys_t1 = "You are a food classification assistant. Follow every rule carefully. ".repeat(110);
+        let multi_p1 = format!("<｜begin▁of▁sentence｜><｜System｜>{sys_t1}<｜User｜>multi turn chat item 1<｜Assistant｜></think>");
+        let (pm1, _) = t.plan(&multi_p1, &tok, 1);
+        t.terminal(pm1.session_id, pm1.base_session_id, false);
+        t.finish(pm1.session_id, &multi_p1, &pm1.ids, &gen, &tok);
+        let multi_p2 = format!("{multi_p1}ok.<｜User｜>follow-up question<｜Assistant｜></think>");
+        let (pm2, _) = t.plan(&multi_p2, &tok, 1);
+        assert_eq!(pm2.session_id, pm1.session_id);
+        t.terminal(pm2.session_id, pm2.base_session_id, false);
+        t.finish(pm2.session_id, &multi_p2, &pm2.ids, &gen, &tok);
+        let multi_id = pm2.session_id;
+
+        // 3. Fire 40 one-shot batch calls sharing template T1 (>1024 shared tokens, <16K total).
+        let mut total_released = 0usize;
+        for i in 0..40 {
+            let prompt = format!("<｜begin▁of▁sentence｜><｜System｜>{sys_t1}<｜User｜>batch product #{i} ingredients list<｜Assistant｜></think>");
+            let (pb, r1) = t.plan(&prompt, &tok, 1);
+            assert!(pb.common >= 1024, "batch call #{i} must reuse template prefix, got {}", pb.common);
+            let r2 = t.terminal(pb.session_id, pb.base_session_id, false);
+            let r3 = t.finish(pb.session_id, &prompt, &pb.ids, &gen, &tok);
+            total_released += r1.len() + r2.len() + r3.len();
+            assert!(!r1.contains(&long_id) && !r2.contains(&long_id) && !r3.contains(&long_id), "long chat evicted at #{i}");
+            assert!(!r1.contains(&multi_id) && !r2.contains(&multi_id) && !r3.contains(&multi_id), "multi-turn chat evicted at #{i}");
+        }
+        // Only long_id + multi_id + <= MAX_SIBLING_ONESHOTS (4) batch siblings should remain!
+        assert!(t.len() <= 2 + MAX_SIBLING_ONESHOTS, "expected <=6 sessions, got {}", t.len());
+        assert!(total_released >= 36, "expected >=36 sibling releases, got {total_released}");
+        assert!(t.sessions.contains_key(&long_id), "long chat must survive batch flood");
+        assert!(t.sessions.contains_key(&multi_id), "multi-turn chat must survive batch flood");
+    }
+
+    #[test]
+    fn tiered_overflow_protects_recent_long_chat_and_ages_out_stale_one() {
+        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let mut t = SessionTable::new(16, 4 << 20);
+        let gen = tok.encode("done.");
+
+        // Insert a recent 70K chat (tier 2) and an aged >6h 70K chat (demotes to tier 0).
+        let long_body = "one two three four five six seven eight ".repeat(8500);
+        let p_recent = format!("<｜begin▁of▁sentence｜><｜System｜>Recent chat.<｜User｜>{long_body}<｜Assistant｜></think>");
+        let (pr, _) = t.plan(&p_recent, &tok, 1);
+        t.terminal(pr.session_id, pr.base_session_id, false);
+        t.finish(pr.session_id, &p_recent, &pr.ids, &gen, &tok);
+        let recent_id = pr.session_id;
+
+        let p_stale = format!("<｜begin▁of▁sentence｜><｜System｜>Stale chat.<｜User｜>{long_body}<｜Assistant｜></think>");
+        let (ps, _) = t.plan(&p_stale, &tok, 1);
+        t.terminal(ps.session_id, ps.base_session_id, false);
+        t.finish(ps.session_id, &p_stale, &ps.ids, &gen, &tok);
+        let stale_id = ps.session_id;
+        t.sessions.get_mut(&stale_id).unwrap().t_used = unix_now().saturating_sub(LONG_PROTECT_AGE_S + 60);
+
+        // Fill table past max_sessions=16 with 20 distinct multi-turn short (<16K) chats.
+        for i in 0..20 {
+            let p1 = format!("<｜begin▁of▁sentence｜><｜System｜>Short distinct chat {i}.<｜User｜>hi {i}<｜Assistant｜></think>");
+            let (a, _) = t.plan(&p1, &tok, 1);
+            t.terminal(a.session_id, a.base_session_id, false);
+            t.finish(a.session_id, &p1, &a.ids, &gen, &tok);
+            let p2 = format!("{p1}done.<｜User｜>more {i}<｜Assistant｜></think>");
+            let (b, _) = t.plan(&p2, &tok, 1);
+            t.terminal(b.session_id, b.base_session_id, false);
+            t.finish(b.session_id, &p2, &b.ids, &gen, &tok);
+        }
+        assert!(t.len() <= 16);
+        assert!(t.sessions.contains_key(&recent_id), "recent 70K chat must survive short-chat overflow");
+        assert!(!t.sessions.contains_key(&stale_id), "stale >6h 70K chat should age out cleanly");
     }
 }

@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <vector>
 
 namespace srv {
@@ -81,6 +82,11 @@ class CopyIndex {
   void clear() {
     head_.clear(), prev_.clear();
     n_ = 0;
+  }
+  void secure_clear() {
+    if (!head_.empty()) explicit_bzero(head_.data(), head_.size() * sizeof(int32_t));
+    if (!prev_.empty()) explicit_bzero(prev_.data(), prev_.size() * sizeof(int32_t));
+    clear();
   }
   int size() const { return n_; }
   // the corpus grew to n tokens (c[0 .. n_) are the ones indexed before)
@@ -144,6 +150,11 @@ struct CopyCorpus {
     if (keep > (size_t)n || (keep && std::memcmp(c.data(), t, keep * 4) != 0)) keep = 0, c.clear(), ix.clear();
     c.insert(c.end(), t + keep, t + n);
     ix.extend(c.data(), n);
+  }
+  void secure_clear() {
+    if (!c.empty()) explicit_bzero(c.data(), c.size() * sizeof(int32_t));
+    c.clear();
+    ix.secure_clear();
   }
 };
 

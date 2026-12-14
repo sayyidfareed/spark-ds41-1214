@@ -42,7 +42,11 @@
 //                /tmp/dsgb10-engine.sock): sessions with exact prefix reuse (--snap-every positions
 //                between window snapshots, thinned with the distance from a session's end unless
 //                --snap-all; saved state in a pool reserved at startup: the smallest
-//                rank's free memory less --session-margin-gib, at most --session-gib; LRU, the evicted
+//                rank's free memory less --session-margin-gib, at most --session-gib.
+//                --max-retained-session-mib N: cap the idle cache without reducing the physical pool.
+//                --min-session-mib N: fail startup below N MiB of reserved state capacity.
+//                --keep-early-snapshot: keep the window at four snapshot intervals for early forks.
+//                LRU, the evicted
 //                spilled to a file of --disk-gib (default 32; 0: none) in --disk-dir (default the
 //                fleet file's RANK<r>_SPILL), prefill in
 //                chunks of --prefill-rows (default 8192 with CED, else 4096 as in the other modes),
@@ -99,6 +103,8 @@
 #include <sched.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -127,6 +133,7 @@
 #include "engram/engram.h"
 #include "model/model.h"
 #include "server/cmd.h"
+#include "server/durable_config.h"
 #include "server/golden.h"
 #include "server/serve.h"
 #include "weights/loader.h"
@@ -281,12 +288,17 @@ struct Args {
   std::string seq_list, route_file, props;  // EXPERIMENT (spectf, generate --loop): prompt-lookup drafts
   int route_every = 0, chain_every = 0;
   int step_timeout_s = 120, engram_cache_mib = 4096;
+  bool engram_prefault = false;  // --engram-prefault: commit the whole Engram cache before serving
   int engram_read_batch = 1;  // the fleet file's RANK<r>_ENGRAM_READ_BATCH
   float temp = 0.f, top_p = 1.f;
   int top_k = 0;
   uint32_t seed = 1;
   std::string socket = "/tmp/dsgb10-engine.sock";
+  std::string secure_socket;
   double session_gib = 12, session_margin_gib = 2;
+  size_t min_session_mib = 0;
+  size_t max_retained_session_bytes = SIZE_MAX;
+  bool keep_early_snapshot = false;
   double disk_gib = 32;  // serve: the store's disk tier (0: none)
   std::string disk_dir;  // its directory (default: the fleet's RANK<r>_SPILL)
   std::string disk_tag;  // its files' tag: rank<r>.<tag>.spill (none: rank<r>.spill)
@@ -348,6 +360,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--first") a.first = std::atoi(val().c_str());
     else if (s == "--step-timeout") a.step_timeout_s = std::atoi(val().c_str());
     else if (s == "--engram-cache-mib") a.engram_cache_mib = std::atoi(val().c_str());
+    else if (s == "--engram-prefault") a.engram_prefault = true;
     else if (s == "--temp") a.temp = std::atof(val().c_str());
     else if (s == "--seed") a.seed = (uint32_t)std::atoll(val().c_str());
     else if (s == "--ctx") a.ctx = std::atoi(val().c_str());
@@ -376,8 +389,18 @@ Args parse(int argc, char** argv) {
     else if (s == "--top-p") a.top_p = std::atof(val().c_str());
     else if (s == "--top-k") a.top_k = std::atoi(val().c_str());
     else if (s == "--socket") a.socket = val();
+    else if (s == "--secure-socket") a.secure_socket = val();
     else if (s == "--session-gib") a.session_gib = std::atof(val().c_str());
     else if (s == "--session-margin-gib") a.session_margin_gib = std::atof(val().c_str());
+    else if (s == "--min-session-mib" || s == "--max-retained-session-mib") {
+      const std::string mib = val();
+      const auto amount = std::strtoull(mib.c_str(), nullptr, 10);
+      if (mib.empty() || mib.find_first_not_of("0123456789") != std::string::npos || amount > (SIZE_MAX >> 20))
+        die("%s requires a nonnegative integer MiB count", s.c_str());
+      if (s == "--min-session-mib") a.min_session_mib = (size_t)amount;
+      else a.max_retained_session_bytes = (size_t)amount << 20;
+    }
+    else if (s == "--keep-early-snapshot") a.keep_early_snapshot = true;
     else if (s == "--disk-gib") a.disk_gib = std::atof(val().c_str());
     else if (s == "--disk-dir") a.disk_dir = val();
     else if (s == "--disk-tag") a.disk_tag = val();
@@ -440,6 +463,10 @@ Args parse(int argc, char** argv) {
     }
     else die("unknown argument %s", s.c_str());
   }
+  if (a.max_retained_session_bytes != SIZE_MAX && a.mode != "serve")
+    die("--max-retained-session-mib requires --mode serve");
+  if ((a.min_session_mib || a.keep_early_snapshot) && a.mode != "serve")
+    die("--min-session-mib and --keep-early-snapshot require --mode serve");
   if (!a.prefill_rows) a.prefill_rows = a.mode == "serve" && !a.exact ? 8192 : 4096;
   if (a.disk_tag.size() > 32 || a.disk_tag.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos)
     die("--disk-tag: at most 32 of a-z, 0-9, _ and -");
@@ -533,7 +560,17 @@ uint64_t run_id(const Args& a) {
   if (!a.no_engram) file(a.hashmap), file(a.shard[0]), file(a.shard[1]);
   const int64_t o[] = {a.max_ctx, a.exact, a.spec, a.draft_fp8, a.prefill_rows, a.small_rows, a.snap_every,
                        a.no_engram, a.layers, a.first, (int64_t)a.ring_cap, a.draft_head4, a.draft_markov8};
-  return keepfile::fnv(o, sizeof o, h);
+  h = keepfile::fnv(o, sizeof o, h);
+  // Include computation-changing environment settings so switching OEA or exactness invalidates kept KV state.
+  for (const char* k : {"DSGB10_OEA", "DSGB10_WIDE_OEA", "DSGB10_NORM_EXACT", "DSGB10_EXACT_SOLO",
+                        "DSGB10_WIDE_EXACT", "DSGB10_WIDE_EXACT_MT", "DSGB10_GSAMPLE", "DSGB10_GCOUPLE"}) {
+    const char* v = std::getenv(k);
+    const char tag = v ? 1 : 0;
+    h = keepfile::fnv(k, std::strlen(k), h);
+    h = keepfile::fnv(&tag, 1, h);
+    if (v) h = keepfile::fnv(v, std::strlen(v), h);
+  }
+  return h;
 }
 
 // /proc/meminfo's MemAvailable (free pages and the page cache the kernel can reclaim), bytes
@@ -568,6 +605,11 @@ void mem_report(int rank, const char* when) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  {
+    struct rlimit rl{0, 0};
+    if (setrlimit(RLIMIT_CORE, &rl) != 0) die("setrlimit(RLIMIT_CORE) failed");
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) die("prctl(PR_SET_DUMPABLE) failed");
+  }
   setvbuf(stdout, nullptr, _IOLBF, 0);
   const Args a = parse(argc, argv);
   const double t0 = now_s();
@@ -653,7 +695,9 @@ int main(int argc, char** argv) {
     sc.shard[0] = a.shard[0];
     sc.shard[1] = a.shard[1];
     sc.cpu = 9;
+    sc.iowq_avoid = {5, 6, 12, 15};  // keep io-wq workers off ring proxies, serve I/O threads, and main thread
     sc.cache_bytes = (size_t)a.engram_cache_mib << 20;
+    sc.prefault_cache = a.engram_prefault;
     sc.read_batch = a.engram_read_batch;  // the fleet file's, for this rank's SSD
     store = std::make_unique<engram::Store>(sc, *emap);
     m.set_engram(emap.get(), store.get());
@@ -728,42 +772,87 @@ int main(int argc, char** argv) {
     size_t dfree = 0, dtotal = 0;
     CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
     const size_t avail = mem_available(), margin = (size_t)(a.session_margin_gib * gib);
-    const size_t cache = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
+    const size_t cache_total = a.no_engram ? 0 : (size_t)a.engram_cache_mib << 20;
+    // a prefaulted cache is already committed, so it is already missing from MemAvailable
+    const size_t cache = (a.no_engram || a.engram_prefault) ? 0 : cache_total;
     const uint64_t mine[3] = {dfree, avail,
                               std::min(dfree > margin ? dfree - margin : 0, avail > margin + cache ? avail - margin - cache : 0)};
     uint64_t all[4][3];
     ring.allgather_host(mine, all, sizeof mine);
     uint64_t pool = (uint64_t)(a.session_gib * gib);
     for (const auto& r : all) pool = std::min(pool, r[2]);
+    const size_t minimum = a.min_session_mib << 20;
+    if (pool < minimum)
+      die("session store: common offer %.1f MiB is below --min-session-mib %zu", pool / 1048576.0, a.min_session_mib);
     m.state_reserve(pool);
     if (a.rank == 0) {
       std::printf("session store: %.2f GiB on every rank (at most %.1f; free device / available host memory before "
                   "it, ranks 0-3:", m.state_capacity() / gib, a.session_gib);
       for (const auto& r : all) std::printf(" %.2f / %.2f", r[0] / gib, r[1] / gib);
-      std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
+      if (a.engram_prefault)
+        std::printf(" GiB, less a margin of %.1f; the Engram cache's %.1f is already resident)\n", margin / gib,
+                    cache_total / gib);
+      else
+        std::printf(" GiB, less a margin of %.1f and the Engram cache's %.1f)\n", margin / gib, cache / gib);
     }
+    if (a.min_session_mib != 0) {
+      CUDA_CHECK(cudaMemGetInfo(&dfree, &dtotal));
+      const uint64_t post[3] = {m.state_capacity(), dfree, mem_available()};
+      ring.allgather_host(post, all, sizeof post);
+      if (a.rank == 0) {
+        std::printf("session store reserved / free device / available host, ranks 0-3:");
+        for (const auto& r : all)
+          std::printf(" %.2f / %.2f / %.2f", r[0] / gib, r[1] / gib, r[2] / gib);
+        std::printf(" GiB\n");
+      }
+      for (int r = 0; r < 4; ++r)
+        if (all[r][0] < minimum || all[r][1] < margin || all[r][2] < margin + cache)
+          die("session store: rank %d missed the reserved-cache or post-allocation memory requirement", r);
+    }
+  }
+  durable::Config durable_images;
+  if (a.mode == "serve") try {
+    durable_images = durable::configure(m, ring, a.rank, disk_dir, disk_tag,
+        [&] { return run_id(a); }, [&] { return !in_git_tree(disk_dir); });
+  } catch (const std::exception& e) { die("ordinary durable startup refused: %s", e.what()); }
+  if (durable_images.workspace) {
+    const size_t margin = static_cast<size_t>(a.session_margin_gib * 1073741824.0);
+    const size_t cache = a.no_engram ? 0 : static_cast<size_t>(a.engram_cache_mib) << 20;
+    const bool reserved = durable::reserve_workspace(m, ring, [&] {
+      size_t device = 0, total = 0;
+      if (cudaMemGetInfo(&device, &total) != cudaSuccess) return size_t{0};
+      const size_t host = mem_available();
+      if (device <= margin || host <= margin || host - margin <= cache) return size_t{0};
+      return std::min(device - margin, host - margin - cache);
+    });
+    if (a.rank == 0)
+      std::printf("ordinary durable fixed workspace: %zu MiB per rank\n",
+                  reserved ? m.state_durable_workspace_bound() >> 20 : size_t{0});
   }
   ring.barrier();
   pin_self(15);
   mem_report(a.rank, ("ready after " + std::to_string((int)(now_s() - t0)) + " s").c_str());
-
   Watchdog wd(a.step_timeout_s, ring);
   if (a.rank != 0) {  // follow rank 0
     follow(m, ring, wd, a.rank);
     mem_report(a.rank, "done");
     return 0;
   }
-
   if (a.mode == "serve") {
     ServeOptions so;
     so.socket = a.socket;
+    so.secure_socket = a.secure_socket;
+    so.durable_image_dir = durable_images.directory; so.durable_image_namespace = durable_images.namespace_id;
+    so.durable_image_bytes = durable_images.bytes;
     so.max_ctx = a.max_ctx;
     so.prefill_rows = a.prefill_rows;
     so.small_rows = a.small_rows;
     so.snap_every = a.snap_every;
     so.slice = a.slice;
     so.snap_thin = !a.snap_all;
+    so.keep_early_snapshot = a.keep_early_snapshot;
     so.budget = (size_t)(a.session_gib * 1073741824.0);
+    so.max_retained_session_bytes = a.max_retained_session_bytes;
     so.keep_index = disk_dir + "/server" + disk_tag + ".index";
     so.keep_bytes = std::min(m.state_disk_capacity(), (size_t)(a.keep_gib * 1073741824.0));  // none without a file
     so.keep_age_s = a.keep_days * 86400;
@@ -779,7 +868,6 @@ int main(int argc, char** argv) {
     mem_report(a.rank, "stopped");
     return rc;
   }
-
   // ---- rank 0: drive ----
   int32_t sampled[model::kMaxRows];
   golden::Golden g(a.golden);
@@ -941,7 +1029,6 @@ int main(int argc, char** argv) {
     n_pref = (ctx - p + a.chunk - 1) / a.chunk;
     return (int32_t)sampled[(ctx - 1 - p) % a.chunk];
   };
-
   if (a.mode == "decode") {
     for (size_t c = 0, p = 0; c < ctxs.size(); ++c) {
       const int ctx = ctxs[c];
@@ -999,7 +1086,6 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
-
   if (a.mode == "batch") {
     struct Sess {
       int ctx = 0, slot = 0;
@@ -1172,7 +1258,6 @@ int main(int argc, char** argv) {
                   m.spec_batch_mismatches());
     return 0;
   }
-
   if (a.mode == "spectf") {
     // engine/dspark's reference run: step i (i >= the prompt's last position) adds position i to the
     // windows and drafts from the golden token at i + 1; d_j is for position i + 1 + j.
@@ -1366,7 +1451,6 @@ int main(int argc, char** argv) {
                     rate[j] / runs[j], runs[j], j == 1 ? " with d1 accepted" : j ? " with d1..d2 accepted" : "");
     return 0;
   }
-
   if (a.mode == "bench") {
     int need = ctxs.back();
     for (int k : a.ks) {
@@ -1632,7 +1716,6 @@ int main(int argc, char** argv) {
     }
     return 0;
   }
-
   // EXPERIMENT (--seq-list, generate --loop; docs/engine.md "Prompt-lookup drafts"): the list's sequences one
   // after another, each prompt from position 0 through the prefill path, then up to N tokens through the
   // decode loop (with --spec, today's drafts: their speed on that output), ending at EOS

@@ -7,7 +7,7 @@ const DEFAULT_TOKENIZER: &str = "/data/models/DeepSeek-V4.1-Flash-UNCENSORED-FP8
 fn usage() -> ! {
     eprintln!(
         "usage:
-  dsfront serve [options]                             the OpenAI-compatible server
+  dsfront serve [options]                             the OpenAI- and Anthropic-compatible server
       --listen ADDR             127.0.0.1:18890; repeat it for more (loopback or specific addresses;
                                 never 0.0.0.0 or ::)
       --engine-socket PATH      /tmp/dsgb10-engine.sock
@@ -15,9 +15,14 @@ fn usage() -> ! {
       --model-name NAME         deepseek-v4.1-flash-uncensored
       --max-tokens N            default and cap for max_tokens: 32768
       --effort N                reasoning effort budget when a request names none: 75
-      --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default)
-                                or 1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, the reasoning
-                                kept across a turn's tool calls)
+      --experimental-tail-cache-render
+                                opt into turn-tail rendering for unmarked 1017 requests
+      --ordinary-prefix-diagnostics
+                                for an ordinary listener only, classify fields at bounded early text-fork byte offsets
+      --encoding E              the chat encoding: v4.1 (DeepSeek-V4.1-Flash's encoding.py, the default),
+                                1017 (DeepSeek-V4.1-Flash-1017's: tool namespaces, reasoning kept across
+                                tool calls), or 1214 (DeepSeek-V4.1-Flash-1214's: 1017 format plus
+                                tokenize_prompt control-token span protection)
       --thinking                thinking on when a request does not say (default off)
       --no-thinking             thinking off when a request does not say (the default; the later
                                 of --thinking and --no-thinking wins); requests can override it
@@ -26,6 +31,8 @@ fn usage() -> ! {
       --prediction-max N        the most prediction tokens sent: 65536
       --temperature T --top-p P sampling defaults: 1.0 and 0.95
       --no-loop-guard           do not stop repetition loops
+      --stream-tool-args        stream a tool call's name, then its argument fragments
+                                (default: send each completed call in one chunk)
       --dump-dir DIR            write each request, prompt and ids to DIR, and at its end the output's
                                 ids (N.out.json; debugging and bench traces)
       --hold-s N                while the engine is down (the ring lent, or a restart), a request
@@ -35,6 +42,8 @@ fn usage() -> ! {
                                 start (mode 600, in a directory of mode 700; it holds the
                                 conversations' text), so that the engine's kept sessions are found again
       --table-days N            sessions unused for longer are not kept: 7
+      --table-sessions N        the most sessions kept in the table (512)
+      --table-tokens N          the most tokens kept across the table (33554432)
       --vision-addr HOST:PORT   accept image_url / image parts: the image encoder (tools/vision) turns
                                 them into embedding rows (docs/vision.md); without it images are refused
       --max-body-mb N           the largest request body taken, in MiB: 64; a larger one is answered
@@ -88,8 +97,37 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime")
 }
 
+#[cfg(target_os = "linux")]
+fn harden_secure_process() {
+    #[repr(C)]
+    struct RLimit {
+        rlim_cur: u64,
+        rlim_max: u64,
+    }
+    extern "C" {
+        fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
+        fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
+    }
+    const RLIMIT_CORE: i32 = 4;
+    const PR_SET_DUMPABLE: i32 = 4;
+    let rl = RLimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { setrlimit(RLIMIT_CORE, &rl) } != 0 {
+        eprintln!("setrlimit(RLIMIT_CORE, 0) failed");
+        std::process::exit(1);
+    }
+    if unsafe { prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+        eprintln!("prctl(PR_SET_DUMPABLE, 0) failed");
+        std::process::exit(1);
+    }
+}
+
 fn serve(args: &[String]) {
-    use dsfront::server::{router, App, ServerConfig};
+    use dsfront::server::{parse_sha256_hex, router, App, ServerConfig};
+    let secure = args.iter().any(|a| a == "--secure");
+    #[cfg(target_os = "linux")]
+    if secure {
+        harden_secure_process();
+    }
     let mut listen: Vec<std::net::SocketAddr> = opts(args, "--listen")
         .iter()
         .map(|v| {
@@ -120,17 +158,47 @@ fn serve(args: &[String]) {
         }
         k
     });
-    if api_key.is_none() {
+    let api_key_sha256 = opt(args, "--api-key-sha256-file").map(|p| {
+        let raw = std::fs::read_to_string(&p).unwrap_or_else(|e| {
+            eprintln!("{p}: {e}");
+            std::process::exit(1)
+        });
+        parse_sha256_hex(&raw).unwrap_or_else(|e| {
+            eprintln!("{p}: {e}");
+            std::process::exit(1)
+        })
+    });
+    if api_key.is_some() && api_key_sha256.is_some() {
+        eprintln!("cannot specify both --api-key-file and --api-key-sha256-file");
+        std::process::exit(2);
+    }
+    if secure {
+        if api_key.is_none() && api_key_sha256.is_none() {
+            eprintln!("--secure requires --api-key-file or --api-key-sha256-file");
+            std::process::exit(2);
+        }
+        for forbidden in ["--vision-addr", "--dump-dir", "--table-file", "--admin-socket", "--ordinary-prefix-diagnostics", "--prediction"] {
+            if args.iter().any(|a| a == forbidden) {
+                eprintln!("--secure forbids {forbidden}");
+                std::process::exit(2);
+            }
+        }
+    } else if api_key.is_none() && api_key_sha256.is_none() {
         eprintln!("warning: no --api-key-file, requests are not authenticated");
     }
     let cfg = ServerConfig {
         model_name: opt(args, "--model-name").unwrap_or_else(|| "deepseek-v4.1-flash-uncensored".into()),
         api_key,
+        api_key_sha256,
+        secure,
         max_tokens_cap: parse_opt(args, "--max-tokens", 32768u32),
         prediction: args.iter().any(|a| a == "--prediction"),
         prediction_max: parse_opt(args, "--prediction-max", 65536usize),
         default_effort: parse_opt(args, "--effort", 75i64).clamp(1, 100),
         encoding: encoding_opt(args),
+        allow_turn_cache_render: false,
+        allow_tail_cache_render: args.iter().any(|arg| arg == "--experimental-tail-cache-render"),
+        ordinary_prefix_diagnostics: args.iter().any(|arg| arg == "--ordinary-prefix-diagnostics"),
         default_thinking: default_thinking(args),
         default_temperature: parse_opt(args, "--temperature", 1.0f32),
         default_top_p: parse_opt(args, "--top-p", 0.95f32),
@@ -139,9 +207,12 @@ fn serve(args: &[String]) {
         dump_dir: opt(args, "--dump-dir").map(Into::into),
         hold: std::time::Duration::from_secs(parse_opt(args, "--hold-s", 600u64)),
         vision_addr: opt(args, "--vision-addr"),
+        stream_tool_args: args.iter().any(|a| a == "--stream-tool-args"),
         max_image_rows: max_image_rows(args),
         max_body_bytes: max_body_bytes(args),
         max_image_rows_in_flight: max_image_rows_in_flight(args),
+        table_max_sessions: parse_opt(args, "--table-sessions", 512usize).max(1),
+        table_max_tokens: parse_opt(args, "--table-tokens", 32usize << 20).max(1),
     };
     let admin = opt(args, "--admin-socket");
     let table = opt(args, "--table-file").map(std::path::PathBuf::from);
@@ -149,8 +220,16 @@ fn serve(args: &[String]) {
     let tok = std::sync::Arc::new(load_tokenizer(args));
     let socket = opt(args, "--engine-socket").unwrap_or_else(|| dsfront::protocol::DEFAULT_SOCKET.into());
     runtime().block_on(async move {
-        let engine = dsfront::engine::EngineClient::start(socket.into());
+        let engine = dsfront::engine::EngineClient::start_with_quiet(socket.into(), secure);
         let app = App::new(cfg, tok, engine);
+        // Bind every address before loading the saved session table so a bind failure never touches it.
+        let mut listeners = Vec::new();
+        for a in &listen {
+            listeners.push(tokio::net::TcpListener::bind(a).await.unwrap_or_else(|e| {
+                eprintln!("cannot listen on {a}: {e}");
+                std::process::exit(1)
+            }));
+        }
         if let Some(t) = &table {
             eprintln!("{}", app.load_sessions(t, table_age_s));
         }
@@ -164,14 +243,6 @@ fn serve(args: &[String]) {
                 }
             });
         }
-        // every address bound before any is served: one that cannot be bound stops the start
-        let mut listeners = Vec::new();
-        for a in &listen {
-            listeners.push(tokio::net::TcpListener::bind(a).await.unwrap_or_else(|e| {
-                eprintln!("cannot listen on {a}: {e}");
-                std::process::exit(1)
-            }));
-        }
         let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
         let gate = app.gate.clone();
         tokio::spawn(async move {
@@ -180,19 +251,25 @@ fn serve(args: &[String]) {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = term.recv() => {}
             }
-            eprintln!("shutting down");
+            if !secure { eprintln!("shutting down"); }
             gate.close(); // requests waiting at the gate are answered now, not at the hold limit
             let _ = stop_tx.send(true);
         });
         let routes = router(app);
         let mut servers = tokio::task::JoinSet::new();
         for (a, l) in listen.iter().zip(listeners) {
-            eprintln!("serving on http://{a}/v1");
+            if !secure { eprintln!("serving on http://{a}/v1"); }
             let mut stop = stop_rx.clone();
             let shutdown = async move {
                 let _ = stop.wait_for(|s| *s).await;
             };
-            servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, routes.clone()).with_graceful_shutdown(shutdown)));
+            if secure {
+                servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, routes.clone()).with_graceful_shutdown(shutdown)));
+            } else {
+                // with the peer's address: the Anthropic route keeps a client's remembered tool calls to it
+                let service = routes.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
+                servers.spawn(std::future::IntoFuture::into_future(axum::serve(l, service).with_graceful_shutdown(shutdown)));
+            }
         }
         while let Some(r) = servers.join_next().await {
             r.expect("server task").expect("server");
@@ -397,7 +474,9 @@ fn tokcheck(args: &[String]) {
 
 /// Compare encoding.rs with encoding.py's output (tools/gen_encoding_cases.py).
 fn enccheck(args: &[String]) {
-    use dsfront::encoding::{encode_messages, parse_message_from_completion_text, Delta, EncodeOptions, StreamParser, ThinkingMode};
+    use dsfront::encoding::{
+        encode_messages, parse_message_from_completion_text, EncodeOptions, ParsedMessage, StreamParser, ThinkingMode,
+    };
     use serde_json::Value;
     let path = args.get(2).unwrap_or_else(|| usage());
     let f = std::fs::File::open(path).unwrap_or_else(|e| {
@@ -480,33 +559,36 @@ fn enccheck(args: &[String]) {
                     (Ok(m), None) => report(&name, format!("encoding.py raised {}, port gave {m:?}", c["error"])),
                     _ => {}
                 }
-                // The streaming parser, fed in random pieces, must agree wherever the reference parses.
+                // The streaming parser, fed in random pieces, must agree wherever the reference parses,
+                // with its tool calls whole and with them in pieces (stream_args). A malformed
+                // invoke or raw parameter can fall back to text sooner in the opt-in stream.
                 let chars: Vec<char> = text.chars().collect();
-                let mut p = StreamParser::new(mode);
-                let mut out = Vec::new();
+                let mut pieces: Vec<String> = Vec::new();
                 let mut i = 0;
                 while i < chars.len() {
                     rng ^= rng << 13;
                     rng ^= rng >> 7;
                     rng ^= rng << 17;
                     let k = 1 + (rng % 9) as usize;
-                    let piece: String = chars[i..(i + k).min(chars.len())].iter().collect();
-                    p.push(&piece, &mut out);
+                    pieces.push(chars[i..(i + k).min(chars.len())].iter().collect());
                     i += k;
                 }
-                p.finish(&mut out);
+                let stream = |stream_args: bool| {
+                    let mut p = StreamParser::new(mode).stream_args(stream_args);
+                    let mut out = Vec::new();
+                    pieces.iter().for_each(|piece| p.push(piece, &mut out));
+                    p.finish(&mut out);
+                    out
+                };
+                let (whole, in_pieces) = (stream(false), stream(true));
                 if let Ok(m) = got {
                     n_stream += 1;
-                    let (mut r, mut ct, mut calls) = (String::new(), String::new(), Vec::new());
-                    for d in out {
-                        match d {
-                            Delta::Reasoning(s) => r.push_str(&s),
-                            Delta::Content(s) => ct.push_str(&s),
-                            Delta::ToolCall(_, n, a) => calls.push((n, a)),
+                    for (how, deltas) in [("stream", whole), ("stream in pieces", in_pieces)] {
+                        let mut s = ParsedMessage::default();
+                        deltas.into_iter().for_each(|d| s.add(d));
+                        if s != m {
+                            report(&name, format!("{how} differs: {s:?}\n  want {m:?}"));
                         }
-                    }
-                    if r != m.reasoning_content || ct != m.content || calls != m.tool_calls {
-                        report(&name, format!("stream differs: reasoning {r:?} content {ct:?} calls {calls:?}\n  want {m:?}"));
                     }
                 }
             }

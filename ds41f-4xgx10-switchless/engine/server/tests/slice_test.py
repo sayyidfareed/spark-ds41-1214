@@ -51,12 +51,16 @@ class Mux(Engine):
             if t == TOKENS:
                 r, n, fl = struct.unpack('<QII', p[:16])
                 rec = self.recs[r]
+                if rec['done'] is not None:
+                    raise ValueError('TOKENS after DONE for request %d' % r)
                 rec['ids'] += struct.unpack('<%dI' % n, p[16:16 + 4 * n])
                 if fl & 1:
                     rec['lp'] += struct.unpack('<%df' % n, p[16 + 4 * n:16 + 8 * n])
                 rec['t_tok'] += [time.time()] * n
             elif t == DONE:
                 (r, reason, pt, cached, comp, q_us, p_us, d_us, el, _) = struct.unpack('<QIIIIQQQII', p[:56])
+                if self.recs[r]['done'] is not None:
+                    raise ValueError('duplicate DONE for request %d' % r)
                 self.recs[r]['done'] = dict(reason=REASONS[reason], prompt=pt, cached=cached, completion=comp,
                                             queue_us=q_us, prefill_us=p_us, decode_us=d_us,
                                             error=p[56:56 + el].decode(), t=time.time())
