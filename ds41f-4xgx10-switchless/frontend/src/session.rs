@@ -536,6 +536,32 @@ impl SessionTable {
         Vec::new()
     }
 
+    /// Release a reservation that was dropped before reaching the engine: an existing cached
+    /// session stays intact and idle for the next turn; a freshly created empty session is
+    /// forgotten without sending a spurious RELEASE; and any pinned fork base is unpinned.
+    pub fn unplan(&mut self, session_id: u64, base_session_id: u64) -> Vec<u64> {
+        let mut released = Vec::new();
+        if let Some(s) = self.sessions.get_mut(&session_id) {
+            s.pending = false;
+            if s.ids.is_empty() && s.dependents == 0 {
+                self.sessions.remove(&session_id);
+            } else if s.retired {
+                released.extend(self.retire(session_id));
+            } else {
+                s.busy = false;
+            }
+        }
+        if let Some(base) = self.sessions.get_mut(&base_session_id) {
+            base.dependents = base.dependents.saturating_sub(1);
+            if base.retired && !base.pending && base.dependents == 0 {
+                self.sessions.remove(&base_session_id);
+                released.push(base_session_id);
+            }
+        }
+        released.extend(self.evict(0));
+        released
+    }
+
     /// Complete engine ownership independently of the client reading its output. A failed
     /// destination stops matching immediately, but its engine state can still serve older
     /// fork requests that already selected it.
@@ -908,5 +934,56 @@ mod tests {
         assert!(t.len() <= 16);
         assert!(t.sessions.contains_key(&recent_id), "recent 70K chat must survive short-chat overflow");
         assert!(!t.sessions.contains_key(&stale_id), "stale >6h 70K chat should age out cleanly");
+    }
+
+    #[test]
+    fn unplan_preserves_continued_session_and_cleans_up_forks_and_retired_base() {
+        let Ok(tok) = Tokenizer::from_file(TOKENIZER) else { return };
+        let mut t = SessionTable::new(8, 1 << 20);
+        let p1 = "<｜begin▁of▁sentence｜><｜System｜>Shared instructions for unplan test.<｜User｜>hello world first turn<｜Assistant｜></think>";
+        let gen = tok.encode("answer one<｜end▁of▁sentence｜>");
+        let (plan1, _) = t.plan(p1, &tok, 1);
+        t.terminal(plan1.session_id, plan1.base_session_id, false);
+        t.finish(plan1.session_id, p1, &plan1.ids, &gen, &tok);
+        let held_ids = t.sessions[&plan1.session_id].ids.clone();
+
+        // Turn 2 plans in-place continuation, then client disconnects before SUBMIT.
+        let p2 = format!("{p1}answer one<｜end▁of▁sentence｜><｜User｜>follow up<｜Assistant｜></think>");
+        let (plan2, _) = t.plan(&p2, &tok, 1);
+        assert_eq!((plan2.session_id, plan2.base_session_id), (plan1.session_id, 0));
+        assert!(t.sessions[&plan1.session_id].busy && t.sessions[&plan1.session_id].pending);
+        let rel = t.unplan(plan2.session_id, plan2.base_session_id);
+        assert!(rel.is_empty());
+        assert!(!t.sessions[&plan1.session_id].busy && !t.sessions[&plan1.session_id].pending);
+        assert_eq!(t.sessions[&plan1.session_id].ids, held_ids);
+
+        // Retry reuses the preserved session in place.
+        let (retry, _) = t.plan(&p2, &tok, 1);
+        assert_eq!((retry.session_id, retry.base_session_id), (plan1.session_id, 0));
+        assert!(retry.reused > 0);
+
+        // Concurrent fork while base is busy: unplanning the fork removes it and unpins base.
+        let (fork, _) = t.plan(&p2, &tok, 1);
+        assert_eq!(fork.base_session_id, plan1.session_id);
+        assert_eq!(t.sessions[&plan1.session_id].dependents, 1);
+        let rel_fork = t.unplan(fork.session_id, fork.base_session_id);
+        assert!(rel_fork.is_empty());
+        assert!(!t.sessions.contains_key(&fork.session_id));
+        assert_eq!(t.sessions[&plan1.session_id].dependents, 0);
+
+        // Fresh unshared session unplanned before submit is forgotten with no engine RELEASE.
+        let (fresh, _) = t.plan("<｜begin▁of▁sentence｜><｜User｜>brand new<｜Assistant｜></think>", &tok, 1);
+        assert_eq!(fresh.base_session_id, 0);
+        let rel_fresh = t.unplan(fresh.session_id, fresh.base_session_id);
+        assert!(rel_fresh.is_empty());
+        assert!(!t.sessions.contains_key(&fresh.session_id));
+
+        // If a base was retired while a fork held a pin, unplanning the fork releases the retired base.
+        let (fork2, _) = t.plan(&p2, &tok, 1);
+        assert_eq!(fork2.base_session_id, plan1.session_id);
+        assert!(t.terminal(retry.session_id, retry.base_session_id, true).is_empty(), "pinned retired base waits");
+        let rel_base = t.unplan(fork2.session_id, fork2.base_session_id);
+        assert_eq!(rel_base, vec![plan1.session_id]);
+        assert!(t.sessions.is_empty());
     }
 }

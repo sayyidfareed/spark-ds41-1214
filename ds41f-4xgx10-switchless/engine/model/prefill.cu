@@ -793,6 +793,14 @@ void Model::prefill_lookup(int a, int M) {
   d_->prefill_engram(a, M, 1 - p.e_last);
 }
 
+void Model::prefill_fresh() {
+  if (!d_->pf) return;
+  Prefill& p = *d_->pf;
+  // a set whose lookups still run is waited for before its buffers are used again (prefill_engram)
+  p.e_pos0[0] = p.e_pos0[1] = -1;
+  p.ced_end = -1;
+}
+
 uint64_t Model::prefill(int a, int M, const Sampling* sp, int handle, const std::vector<int>& snaps, bool ced) {
   return d_->prefill(a, M, sp, handle, snaps, ced);
 }

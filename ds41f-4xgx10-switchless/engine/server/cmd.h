@@ -27,6 +27,18 @@ struct Watchdog {
   ~Watchdog();
 };
 
+// Arms Watchdog for the scope if not already armed (safe for nested calls).
+struct WatchdogGuard {
+  Watchdog& wd;
+  bool active;
+  explicit WatchdogGuard(Watchdog& w) : wd(w), active(w.started.load() == 0) {
+    if (active) wd.started = now_s();
+  }
+  ~WatchdogGuard() {
+    if (active) wd.started = 0;
+  }
+};
+
 // A session's state operation (model.h state_*), applied by every rank in order.
 enum : int32_t {
   kStSave = 1,     // state_save(h, a, b)
@@ -78,7 +90,9 @@ enum : int32_t {
   kCmdStageTextCheckpoint = 27,  // read one spilled snapshot into a fresh handle
   kCmdSecureClearSlots = 29,     // zeroize slots in c.flags bitmask on all ranks + barrier
 };
-enum : uint32_t { kPfSample = 1, kPfCed = 2 };  // kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md)
+// kPfCed: a CED chunk (Model::prefill's ced, docs/ced.md). kPfFresh: the chunk does not go on from the prefill
+// chunk issued before it (Model::prefill_fresh): the first chunk of a read, or one after another read's chunk
+enum : uint32_t { kPfSample = 1, kPfCed = 2, kPfFresh = 4 };
 struct Cmd {
   int32_t op = kCmdStop;
   int32_t rows = 0, pos0 = 0;  // kCmdStep, kCmdRows, kCmdPrefill: the rows; kCmdDecode: the first position

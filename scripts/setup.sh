@@ -66,6 +66,7 @@ install -m 755 "$BUILD_ROOT/engine/engram/engram_rowcheck" "$STAGE_BIN/engram_ro
 install -m 755 "$BUILD_ROOT/rust-target/release/dsfront" "$STAGE_BIN/dsfront"
 install -m 644 "$SRC/tools/stack4/cfmlp_cml.bin" "$STAGE_BIN/cfmlp_cml.bin"
 install -m 755 "$SRC/tools/vision/vision_encoder.py" "$STAGE_BIN/vision_encoder.py"
+install -m 644 "$SRC/tools/vision/jpeg_recovery.py" "$STAGE_BIN/jpeg_recovery.py"
 
 # 1. Generate a chmod 600 API key if missing
 if [ ! -f "$API_KEY_FILE" ]; then

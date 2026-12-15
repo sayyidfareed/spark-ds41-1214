@@ -276,6 +276,10 @@ class Model {
   // alone. The history (set_tokens) must hold -1 at those positions. Text requests never call it.
   void set_images(int n, const int32_t* lo, const int32_t* hi, const uint16_t* rows);
   void prefill_lookup(int a, int M);
+  // The next prefill chunk does not go on from the prefill chunk before it (another slot's chunk, or a
+  // request that ended early, ran in between): pending Engram lookups started for a chunk that will not
+  // come are not this chunk's (they are matched by position only), and CED's kept positions start a new run.
+  void prefill_fresh();
   // The prefill path's buffers and the weights it gathers, made now instead of by the first prefill:
   // every rank at the same point, after set_engram(). This rank's allocations come before ring's host
   // barrier and the weights' all-gathers after it, so a rank that cannot allocate stops every rank at

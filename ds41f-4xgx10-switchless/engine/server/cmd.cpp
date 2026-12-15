@@ -162,6 +162,7 @@ model::Ctl to_ctl(const Cmd& c) {
 
 uint64_t run_prefill(model::Model& m, const Cmd& c) {
   const std::vector<int> snaps(c.snaps, c.snaps + c.n_snaps);
+  if (c.flags & kPfFresh) m.prefill_fresh();
   const uint64_t n =
       m.prefill(c.pos0, c.rows, (c.flags & kPfSample) ? &c.sp : nullptr, c.handle, snaps, (c.flags & kPfCed) != 0);
   if (c.next > 0) m.prefill_lookup(c.pos0 + c.rows, c.next);
@@ -242,6 +243,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   static const float cf_alpha = getenv("DSGB10_CF_ALPHA") ? (float)atof(getenv("DSGB10_CF_ALPHA")) : 1.f;
   auto gate_of = [&] { return rgate ? relax_thresh : rate.thresh(c) * cf_alpha; };
   auto verify = [&](int bound) {
+    WatchdogGuard wg(wd);
     cfg.thresh = gate_of();
     e.gate(cfg.thresh);
     return m.launch_verify(c.sp, cfg, std::min(bound, c.limit - 1));
@@ -267,7 +269,11 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
   }
   std::vector<int32_t> slog_in{c.tokens[0]};
   if (slog) std::fprintf(slog, "{\"req\":1,\"pos0\":%d,\"max_new\":%d,\"temp\":%.3f,\"n_top\":%d}\n", c.pos0, c.max_new, c.sp.temperature, c.sp.n_top);
-  const uint64_t first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
+  uint64_t first = 0;
+  {
+    WatchdogGuard wg(wd);
+    first = m.launch_spec(1, c.pos0, c.tokens, c.sp, cfg);
+  }
   int launched = 1, prev_rows = 1;
   const bool sw_on = cs && CopyKnobs::get().sw;  // copy drafts
   bool sw_wait = false;
@@ -277,7 +283,10 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     const model::SampleOut& o = m.wait(first + i);
     wd.started = 0;
     g_t_wait.push_back(now_s());
-    if (i + 1 < launched) m.engram_late(o.next_pos0, o.next_rows, o.next_tok);  // step i + 1's rows
+    if (i + 1 < launched) {
+      WatchdogGuard wg(wd);
+      m.engram_late(o.next_pos0, o.next_rows, o.next_tok);  // step i + 1's rows
+    }
     if (mhf) {  // stack4: the step's rows of main_hidden
       const int32_t hd[4] = {i, o.pos0, o.step_rows, o.rows};
       std::fwrite(hd, 4, 4, mhf);
@@ -362,6 +371,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     // (copy drafts: not at a change of step kind: the other loop's first row is that token)
     if (stop && i + 1 == launched && H > F && H <= feed && !(sw_on && e.why == kEndSwitch)) {  // the step that feeds the last token
       verify(H), ++launched;
+      WatchdogGuard wg(wd);
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
     if (stop && i + 1 < launched) {  // the queued step still runs
@@ -391,6 +401,7 @@ DecodeEnd spec_loop(model::Model& m, const Cmd& c, Watchdog& wd, const OnSample&
     }
     if (i + 1 == launched) {  // not queued ahead: the rows are known now
       verify(o.next_pos0 + o.next_rows - 1), ++launched;
+      WatchdogGuard wg(wd);
       m.engram_late(o.next_pos0, o.next_rows, o.next_tok);
     }
     // the step after it starts at most at next_pos0 + next_rows (every draft accepted)
@@ -821,6 +832,7 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
   // a verify step's rows, as the device lays them out (the entries on in order, each its nx), for its
   // Engram lookups: once the step before it has reported (nx), and before it is waited for
   auto late_rows = [&](Step& s) {
+    WatchdogGuard wg(wd);
     int32_t t[model::kMaxRows], p[model::kMaxRows], sl[model::kMaxRows];
     int R = 0;
     if (s.copy) {  // the device's layout with the windows (spec_batch.h), by the same function
@@ -922,7 +934,10 @@ std::vector<DecodeEnd> spec_batch_loop(model::Model& m, const Cmd& c, const std:
     }
     ++n_launch;
     b.pos_bound = std::min(bound, lim - 1);
-    s.id = given ? m.launch_spec_batch(b) : m.launch_verify_batch(b);
+    {
+      WatchdogGuard wg(wd);
+      s.id = given ? m.launch_spec_batch(b) : m.launch_verify_batch(b);
+    }
     s.late = !given;  // a given step's rows are the host's: launch_spec_batch looked them up
     q.push_back(s);
   };

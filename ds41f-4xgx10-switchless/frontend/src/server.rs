@@ -6,8 +6,9 @@
 //! for stop strings and loops, and parsed into reasoning, content and tool calls.
 
 use crate::encoding::{
-    api_tool_name, encode_messages_rendered_with_prefix_regions_and_tails, Delta, EncodeOptions, Encoding, ParsedMessage,
-    PrefixRegions, StreamParser, ThinkingMode, TAIL_CACHE_FORMAT, TURN_CACHE_FORMAT,
+    api_tool_name, encode_messages_rendered_with_prefix_regions_and_tails, ControlMarker, Delta, EncodeOptions,
+    Encoding, ParsedMessage, PrefixRegions, StreamParser, ThinkingMode, DSML, EOS, TAIL_CACHE_FORMAT, THINK_END,
+    TURN_CACHE_FORMAT,
 };
 use crate::engine::{EngineClient, Event as EngineEvent};
 use crate::gate::{Gate, Pass, Refused, RETRY_AFTER_S};
@@ -141,6 +142,8 @@ pub struct App {
     sessions: Mutex<SessionTable>,
     image_tails: Mutex<ImageTailTable>,
     think_end_id: Option<u32>,
+    eos_id: Option<u32>,
+    dsml_id: Option<u32>,
     counter: AtomicU64,
     completion_metrics: Mutex<CompletionMetrics>,
     /// prompt plus tokens so far, summed over the ordinary requests in flight (never updated in secure mode)
@@ -149,7 +152,9 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: ServerConfig, tok: Arc<Tokenizer>, engine: EngineClient) -> Arc<App> {
-        let think_end_id = tok.token_id("</think>");
+        let think_end_id = tok.token_id(THINK_END);
+        let eos_id = tok.token_id(EOS);
+        let dsml_id = tok.token_id(DSML);
         let gate = Gate::new(cfg.hold);
         let image_rows = crate::vision::RowsInFlight::new(cfg.max_image_rows_in_flight);
         let (tool_memory, sessions, image_tails) = if cfg.secure {
@@ -175,6 +180,8 @@ impl App {
             sessions: Mutex::new(sessions),
             image_tails: Mutex::new(image_tails),
             think_end_id,
+            eos_id,
+            dsml_id,
             counter: AtomicU64::new(0),
             completion_metrics: Mutex::default(),
             context_tokens: Arc::default(),
@@ -203,6 +210,11 @@ impl App {
         for id in ids {
             self.engine.release(id);
         }
+    }
+
+    fn text_unplan(&self, session_id: u64, base_session_id: u64) {
+        let released = self.sessions.lock().unwrap().unplan(session_id, base_session_id);
+        self.release_sessions(released);
     }
 
     fn text_terminal(&self, session_id: u64, base_session_id: u64, failed: bool) {
@@ -835,7 +847,7 @@ fn tool_payload(t: &Value) -> Result<Value, String> {
         return Err("each tool function needs a name".into());
     }
     let mut out = Map::new();
-    for k in ["name", "description", "parameters", "strict"] {
+    for k in ["name", "description", "parameters", "strict", "namespace"] {
         if let Some(v) = f.get(k) {
             if !v.is_null() {
                 out.insert(k.into(), v.clone());
@@ -1153,7 +1165,7 @@ struct PlannedText {
 impl Drop for PlannedText {
     fn drop(&mut self) {
         if !self.submitted {
-            self.app.text_terminal(self.plan.session_id, self.plan.base_session_id, true);
+            self.app.text_unplan(self.plan.session_id, self.plan.base_session_id);
         }
     }
 }
@@ -1174,6 +1186,9 @@ pub(crate) struct Gen {
     rx: mpsc::UnboundedReceiver<EngineEvent>,
     stop_ids: Vec<u32>,
     stopper: StopMatcher,
+    stop_in_bytes: usize,
+    stop_out_bytes: usize,
+    pending_markers: Vec<(usize, ControlMarker)>,
     parser: StreamParser,
     dec: StreamDecoder,
     /// every id the engine sent (the session holds these)
@@ -1223,8 +1238,17 @@ impl Gen {
                         }
                         let mut text = String::new();
                         self.dec.push(&self.app.tok, id, &mut text);
-                        let (pass, hit) = self.stopper.push(&text);
-                        self.parser.push(&pass, out);
+                        let marker = if self.app.think_end_id == Some(id) {
+                            Some(ControlMarker::ThinkEnd)
+                        } else if self.app.eos_id == Some(id) {
+                            Some(ControlMarker::Eos)
+                        } else if self.app.dsml_id == Some(id) {
+                            Some(ControlMarker::Dsml)
+                        } else {
+                            None
+                        };
+                        let marker_rel = marker.map(|k| (text.len().saturating_sub(tb.len()), k));
+                        let hit = self.push_stop_text(&text, marker_rel, out);
                         if hit {
                             self.stopped = Some(Finish::Stop);
                             self.app.engine.cancel(self.req_id);
@@ -1372,15 +1396,52 @@ impl Gen {
         self.app.release_sessions(released);
     }
 
+    /// Forward decoded text (and optional authenticated control marker) through StopMatcher into
+    /// StreamParser while preserving exact byte offsets across StopMatcher holdback.
+    fn push_stop_text(&mut self, text: &str, marker: Option<(usize, ControlMarker)>, out: &mut Vec<Delta>) -> bool {
+        if let Some((rel, kind)) = marker {
+            if !text.is_empty() {
+                self.pending_markers.push((self.stop_in_bytes + rel, kind));
+            }
+        }
+        self.stop_in_bytes += text.len();
+        let (pass, hit) = self.stopper.push(text);
+        self.emit_passed(&pass, out);
+        if hit {
+            self.pending_markers.clear();
+        }
+        hit
+    }
+
+    fn emit_passed(&mut self, pass: &str, out: &mut Vec<Delta>) {
+        if pass.is_empty() {
+            return;
+        }
+        let start = self.stop_out_bytes;
+        let end = start + pass.len();
+        self.stop_out_bytes = end;
+        let mut local = Vec::new();
+        self.pending_markers.retain(|&(abs_off, kind)| {
+            if abs_off < start {
+                false
+            } else if abs_off < end {
+                local.push((abs_off - start, kind));
+                false
+            } else {
+                true
+            }
+        });
+        self.parser.push_marked(pass, &local, out);
+    }
+
     /// Pass on the text still held by the decoder and the stop matcher.
     fn flush(&mut self, out: &mut Vec<Delta>) {
         let mut rest = String::new();
         self.dec.finish(&mut rest);
-        let (pass, hit) = self.stopper.push(&rest);
-        self.parser.push(&pass, out);
+        let hit = self.push_stop_text(&rest, None, out);
         if !hit {
             let tail = self.stopper.finish();
-            self.parser.push(&tail, out);
+            self.emit_passed(&tail, out);
         }
     }
 
@@ -1423,8 +1484,18 @@ fn incoming_prefix_region(p: &Prepared, plan: &Plan) -> Option<&'static str> {
         .and_then(|regions| regions.classify(plan.shared, p.prompt.len()))
 }
 
+#[cfg(test)]
 fn parser(cfg: &ServerConfig, p: &Prepared) -> StreamParser {
     StreamParser::with_tools(p.mode, p.tools).stream_args(p.stream && cfg.stream_tool_args)
+}
+
+fn live_parser(app: &App, p: &Prepared) -> StreamParser {
+    let sp = if app.think_end_id.is_some() && app.eos_id.is_some() && app.dsml_id.is_some() {
+        StreamParser::with_tools_provenance(p.mode, p.tools)
+    } else {
+        StreamParser::with_tools(p.mode, p.tools)
+    };
+    sp.stream_args(p.stream && app.cfg.stream_tool_args)
 }
 
 pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at: Instant) -> Result<Gen, ApiError> {
@@ -1490,7 +1561,10 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
             rx,
             stop_ids,
             stopper: StopMatcher::new(p.stops.clone()),
-            parser: parser(&app.cfg, p),
+            stop_in_bytes: 0,
+            stop_out_bytes: 0,
+            pending_markers: Vec::new(),
+            parser: live_parser(app, p),
             dec: StreamDecoder::default(),
             ids: Vec::new(),
             kept: 0,
@@ -1596,7 +1670,10 @@ pub(crate) async fn start(app: &Arc<App>, p: &Prepared, pass: Pass, received_at:
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: parser(&app.cfg, p),
+        stop_in_bytes: 0,
+        stop_out_bytes: 0,
+        pending_markers: Vec::new(),
+        parser: live_parser(app, p),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1695,7 +1772,10 @@ async fn start_images(app: &Arc<App>, p: &Prepared, pass: Pass, info: crate::pro
         rx,
         stop_ids,
         stopper: StopMatcher::new(p.stops.clone()),
-        parser: parser(&app.cfg, p),
+        stop_in_bytes: 0,
+        stop_out_bytes: 0,
+        pending_markers: Vec::new(),
+        parser: live_parser(app, p),
         dec: StreamDecoder::default(),
         ids: Vec::new(),
         kept: 0,
@@ -1933,12 +2013,15 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                 }
             }
         };
-        let mut gen = match start(&app, &p, pass, received_at).await {
-            Ok(g) => g,
-            Err(e) => {
-                send_all(&tx, wire.error(&e)).await;
-                return;
-            }
+        let mut gen = tokio::select! {
+            r = start(&app, &p, pass, received_at) => match r {
+                Ok(g) => g,
+                Err(e) => {
+                    send_all(&tx, wire.error(&e)).await;
+                    return;
+                }
+            },
+            _ = tx.closed() => return, // client gone before SUBMIT; PlannedText::drop unplans safely
         };
         dump(&app, &req, &p, &gen);
         if !send_all(&tx, wire.start(gen.prompt_ids.len())).await {
@@ -1946,7 +2029,10 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
         }
         let mut out = Vec::new();
         loop {
-            let end = gen.next(&mut out).await;
+            let end = tokio::select! {
+                end = gen.next(&mut out) => end,
+                _ = tx.closed() => return, // client gone during prefill/decode; dropping gen cancels on engine
+            };
             for d in out.drain(..) {
                 if !send_all(&tx, wire.delta(d)).await {
                     return; // client gone; dropping gen cancels the request
@@ -3888,5 +3974,153 @@ pub(crate) mod tests {
         assert!(out.contains("tensorfold:requests_running 0"), "missing Prometheus gauge: {out}");
         assert!(out.contains("tensorfold:session_table_sessions 0"), "missing session table gauge: {out}");
         srv2.abort();
+    }
+
+    #[test]
+    fn tool_payload_preserves_nested_function_namespace() {
+        let t = json!({
+            "type": "function",
+            "function": {"name": "search", "namespace": "web", "description": "Find pages"}
+        });
+        let p = tool_payload(&t).unwrap();
+        assert_eq!(p["function"]["namespace"], json!("web"));
+        assert_eq!(p["function"]["name"], json!("search"));
+    }
+
+    #[tokio::test]
+    async fn live_gen_provenance_survives_stop_holdback_and_quoted_param_end() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use crate::encoding::{ASSISTANT_SP, BOS, DSML, EOS, SYSTEM_SP, THINK_END, THINK_START, USER_SP};
+
+        let mut vocab: serde_json::Map<String, Value> = crate::tokenizer::bytes_to_unicode()
+            .iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), json!(id)))
+            .collect();
+        let specials = [BOS, EOS, SYSTEM_SP, USER_SP, ASSISTANT_SP, THINK_START, THINK_END, DSML];
+        let mut added = Vec::new();
+        for (i, sp) in specials.iter().enumerate() {
+            let id = 256 + i;
+            vocab.insert((*sp).into(), json!(id));
+            added.push(json!({"id": id, "content": sp, "special": true, "normalized": false}));
+        }
+        let tok = Arc::new(
+            Tokenizer::from_json(&json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": added}).to_string())
+                .unwrap(),
+        );
+        let think_end_id = tok.token_id(THINK_END).unwrap();
+        let eos_id = tok.token_id(EOS).unwrap();
+        let dsml_id = tok.token_id(DSML).unwrap();
+
+        let mut gen_ids = Vec::new();
+        let push_bytes = |dst: &mut Vec<u32>, s: &str| {
+            for &b in s.as_bytes() {
+                dst.push(b as u32);
+            }
+        };
+        push_bytes(&mut gen_ids, "saw </think> literal");
+        gen_ids.push(think_end_id);
+        push_bytes(&mut gen_ids, "\n\n<");
+        gen_ids.push(dsml_id);
+        push_bytes(&mut gen_ids, " calls>\n<");
+        gen_ids.push(dsml_id);
+        push_bytes(&mut gen_ids, " invoke name=\"ping\">\n<");
+        gen_ids.push(dsml_id);
+        push_bytes(&mut gen_ids, " parameter name=\"msg\" string=\"true\">quoted `</");
+        gen_ids.push(dsml_id);
+        push_bytes(&mut gen_ids, " parameter>` ok</");
+        gen_ids.push(dsml_id);
+        push_bytes(&mut gen_ids, " parameter>\n</");
+        gen_ids.push(dsml_id);
+        push_bytes(&mut gen_ids, " invoke>\n</");
+        gen_ids.push(dsml_id);
+        push_bytes(&mut gen_ids, " calls>");
+        gen_ids.push(eos_id);
+
+        let sock = std::env::temp_dir().join(format!("dsfront-prov-e2e-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let send_ids = gen_ids.clone();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let hello = crate::protocol::Frame::HelloEngine(crate::protocol::HelloEngine {
+                    version: crate::protocol::VERSION,
+                    max_context: 1_048_576,
+                    vocab_size: 129_280,
+                    eos_id,
+                    max_sessions: 4,
+                    name: "m".into(),
+                });
+                let _ = s.write_all(&hello.encode()).await;
+                while let Ok(Some((ty, payload))) = crate::protocol::read_frame(&mut s).await {
+                    if let Ok(crate::protocol::Frame::Submit(sub)) = crate::protocol::Frame::decode(ty, &payload, |_| 0) {
+                        let toks = crate::protocol::Frame::Tokens(crate::protocol::Tokens {
+                            req_id: sub.req_id,
+                            ids: send_ids.clone(),
+                            logprobs: None,
+                            top: None,
+                        });
+                        let done = crate::protocol::Frame::Done(crate::protocol::Done {
+                            req_id: sub.req_id,
+                            reason: DoneReason::Stop,
+                            prompt_tokens: sub.prompt.len() as u32,
+                            cached_tokens: 0,
+                            completion_tokens: send_ids.len() as u32,
+                            queue_us: 0,
+                            prefill_us: 1000,
+                            decode_us: 1000,
+                            error: String::new(),
+                        });
+                        let _ = s.write_all(&toks.encode()).await;
+                        let _ = s.write_all(&done.encode()).await;
+                        break;
+                    }
+                }
+            }
+        });
+
+        let engine = EngineClient::start_with_quiet(sock.clone(), false);
+        let app = App::new(cfg(), tok, engine);
+        for _ in 0..50 {
+            if app.engine.info().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(app.engine.info().is_some(), "mock engine did not handshake");
+
+        let routes = router(app);
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = axum::serve(tcp, routes.into_make_service_with_connect_info::<std::net::SocketAddr>()).await;
+        });
+
+        let body = json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": true,
+            "stop": ["</think>STOP"],
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]
+        }).to_string();
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req_raw = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s.write_all(req_raw.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        srv_task.abort();
+        let _ = std::fs::remove_file(&sock);
+
+        let (_, json_body) = resp.split_once("\r\n\r\n").expect("valid HTTP response");
+        let v: Value = serde_json::from_str(json_body).expect("valid JSON completion");
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls", "resp={json_body}");
+        assert_eq!(v["choices"][0]["message"]["reasoning_content"], "saw </think> literal");
+        assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "ping");
+        let args_str = v["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].as_str().unwrap();
+        let args: Value = serde_json::from_str(args_str).unwrap();
+        assert_eq!(args["msg"], "quoted `</｜DSML｜ parameter>` ok");
     }
 }

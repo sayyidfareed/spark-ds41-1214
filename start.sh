@@ -34,6 +34,7 @@ if [ "${ENABLE_VISION:-1}" = 1 ] && { [ "$ACTION" = "start" ] || [ "$ACTION" = "
         -e VISION_PRELOAD=1 \
         -v "$VISION_DIR:/model:ro" \
         -v "$STAGE_BIN/vision_encoder.py:/app/vision_encoder.py:ro" \
+        -v "$STAGE_BIN/jpeg_recovery.py:/app/jpeg_recovery.py:ro" \
         "${VISION_DOCKER_IMAGE:-nvcr.io/nvidia/pytorch:25.09-py3}" \
         python3 /app/vision_encoder.py --model /model --host "${VISION_HOST:-127.0.0.1}" --port "${VISION_PORT:-18950}" >/dev/null
     else
@@ -72,7 +73,8 @@ ENGINE_ARGS=(
   --max-ctx "${MAX_CTX:-1048576}"
   --slots "${SLOTS:-16}"
   --big-slots "${BIG_SLOTS:-6}"
-  --slice 64
+  --slice "${SLICE:-64}"
+  --weave-ms "${WEAVE_MS:-250}"
   --session-gib "${SESSION_GIB:-8}"
   --disk-gib "${DISK_GIB:-16}"
   --setenv DSGB10_BUDGET=1
@@ -120,7 +122,6 @@ export DSGB10_ENGINE_ARGS="${ENGINE_ARGS[*]}"
 export DSGB10_KEEP_GIB="${KEEP_GIB:-4}"
 export DSGB10_HOME="$DATA_DIR/service"
 export DSGB10_ORDINARY_IMAGE_PREFIX_CACHE=1
-export DSGB10_ORDINARY_PREFILL_DECODE=1
 export DSGB10_ORDINARY_IMAGE_DURABLE=1
 export DSGB10_ORDINARY_IMAGE_DURABLE_BYTES=8589934592
 export DSGB10_ORDINARY_IMAGE_FIXED_WORKSPACE=1
