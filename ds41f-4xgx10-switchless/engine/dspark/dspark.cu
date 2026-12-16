@@ -49,20 +49,11 @@ const __nv_bfloat16* bf(const uint16_t* p) { return reinterpret_cast<const __nv_
 
 __device__ __forceinline__ bool better(float v, int id, float bv, int bid) { return v > bv || (v == bv && id < bid); }
 
-// couple: the sampler's noise (model/sample.cu: mix64, unit and the two constants must stay the same there and here)
-__device__ __forceinline__ uint64_t nz_mix64(uint64_t x) {
-  x ^= x >> 31;
-  x *= 0xBF58476D1CE4E5B9ull;
-  x ^= x >> 29;
-  x *= 0x94D049BB133111EBull;
-  x ^= x >> 32;
-  return x;
-}
+// couple: the sampler's noise (model/sample_rng.h: exact shared mix64 + Gumbel helper)
 __device__ __forceinline__ float nz_gumbel(uint64_t seed, int pos, int id) {
-  const uint64_t base = nz_mix64(seed) ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ull);
-  const uint64_t h = nz_mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull);
-  const float u = model::ops::sample_unit(h);
-  return -logf(-logf(u));
+  const uint64_t base = model::ops::sample_mix64(seed) ^ ((uint64_t)(uint32_t)pos * 0x9E3779B97F4A7C15ull);
+  const uint64_t h = model::ops::sample_mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull);
+  return model::ops::sample_gumbel(h);
 }
 
 // ---- kernels ------------------------------------------------------------------------------------------------

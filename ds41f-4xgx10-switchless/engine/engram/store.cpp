@@ -2,6 +2,7 @@
 // bookkeeping of reads in flight. The control thread hands it Requests through a ring; the worker
 // resolves each owned cell from the cache, by joining a read already in flight, or by a new
 // O_DIRECT read of the smallest 512-byte-aligned window around the record.
+#include "common/hostwait.h"
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <pthread.h>
@@ -522,7 +523,20 @@ struct Store::Impl {
         if (iowq_pending) iowq_set();
         continue;
       }
-      if (t - last < spin_ns) continue;  // spin: lowest latency for the next request or completion
+      if (t - last < spin_ns) {  // spin: lowest latency for the next request or completion
+        // DSGB10_HOST_WFE & 4: park on the queue's tail (submit()'s store wakes the core), at most
+        // DSGB10_HOST_WFE_ENGRAM_NS, so completions are reaped as before
+        static_assert(sizeof(q_tail) == sizeof(uint32_t) && std::atomic<uint32_t>::is_always_lock_free,
+                      "q_tail must be lock-free 32-bit for WFET");
+        static const bool hw = hostwait::on(4);
+        static const uint32_t hw_ns = hostwait::env_ns("DSGB10_HOST_WFE_ENGRAM_NS", 5000);
+        if (hw) {
+          const uint32_t* w = reinterpret_cast<const uint32_t*>(&q_tail);
+          const uint32_t v = q_tail.load(std::memory_order_acquire);
+          if (v == q_scan) hostwait::park(w, v, hw_ns);
+        }
+        continue;
+      }
       if (n_inflight_reads) {
         ring->submit(1);  // block until a read completes
         if (iowq_pending) iowq_set();

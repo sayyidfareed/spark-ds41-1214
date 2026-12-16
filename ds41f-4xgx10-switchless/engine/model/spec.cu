@@ -101,7 +101,7 @@ ops::StepSamp samp_of(const Sampling& s) { return ops::StepSamp{s.seed, s.temper
 // stack4: cert_bodies > 0: the certified bodies follow the plain ones; a step takes them when every row's session is
 // greedy and asks no top logprobs (the sampler then needs the argmax alone).
 __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops::SpecState* ss, ops::StepIn* d,
-                          cudaGraphConditionalHandle h, int cert_bodies) {
+                          cudaGraphConditionalHandle h, int cert_bodies, int cert_sampled) {
   constexpr int n = sizeof(ops::StepIn) / 4;
   static_assert(sizeof(ops::StepIn) % 4 == 0, "StepIn");
   const uint32_t slot = *counter % ops::kInSlots;
@@ -123,7 +123,10 @@ __global__ void k_spec_in(const ops::StepIn* ring, uint32_t* counter, const ops:
       bool ok = d->rows >= 1 && d->rows <= cert_bodies;
       for (int r = 0; ok && r < d->rows; ++r) {
         const ops::StepSamp& sp = d->samp[min(max(d->sess[r], 0), ops::kMaxSess - 1)];
-        ok = !(sp.temperature > 0.f) && sp.n_top <= 0;
+        const int tk = sp.top_k > 0 ? (sp.top_k & (ops::kSampGumbel - 1)) : 0;
+        const bool greedy = !(sp.temperature > 0.f);
+        const bool gum_ok = cert_sampled && sp.temperature > 0.f && sp.top_p >= 1.f && tk == 0;
+        ok = (greedy || gum_ok) && sp.n_top <= 0;
       }
       if (ok) cv = cert_bodies;
     }
@@ -972,8 +975,8 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
   CUDA_CHECK(cudaGraphConditionalHandleCreate(&h, g, 0, 0));
   // the step's rows, and the switch's value
   CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, g, nullptr, nullptr, 0, mode));
-  const int cert_bodies = cert.on && head_coded ? kMaxSessRows : 0;  // stack4
-  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, cert_bodies);
+  const int cert_bodies = cert.on && head_coded ? kMaxSessRows : 0;  // stack4 + CERT=2
+  k_spec_in<<<1, 128, 0, st>>>(in_h, in_ctr, sp.ss, in_d, h, cert_bodies, cert.sampled ? 1 : 0);
   CUDA_CHECK(cudaGetLastError());
   cudaStreamCaptureStatus cs;
   const cudaGraphNode_t* deps = nullptr;

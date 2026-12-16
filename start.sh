@@ -67,7 +67,7 @@ FRONT_ARGS=(
 )
 [ "${THINKING:-1}" = 1 ] && FRONT_ARGS+=(--thinking) || FRONT_ARGS+=(--no-thinking)
 [ "${ENABLE_VISION:-1}" = 1 ] && FRONT_ARGS+=(--vision-addr "${VISION_HOST:-127.0.0.1}:${VISION_PORT:-18950}")
-[ "${ENABLE_COPY:-0}" = 1 ] && FRONT_ARGS+=(--prediction)
+[ "${ENABLE_COPY:-1}" = 1 ] && FRONT_ARGS+=(--prediction)
 
 ENGINE_ARGS=(
   --max-ctx "${MAX_CTX:-1048576}"
@@ -86,7 +86,8 @@ ENGINE_ARGS=(
   --setenv DSGB10_HEAD4_C1=1
   --setenv "DSGB10_CF_MLP=$STAGE_BIN/cfmlp_cml.bin"
   --setenv DSGB10_CF_ALPHA=1.0
-  --setenv DSGB10_CERT=1
+  --setenv DSGB10_CERT=${CERT_MODE:-2}
+  --setenv DSGB10_HOST_WFE=${HOST_WFE:-7}
   --min-session-mib 6144
   --max-retained-session-mib 6144
   --keep-early-snapshot
@@ -103,8 +104,21 @@ ENGINE_ARGS=(
 if [ "$TOPOLOGY" = "switch" ]; then
   ENGINE_ARGS+=(--setenv DSGB10_RING_DIRECT=2 --setenv DSGB10_RING_RSBAL=1)
 fi
-[ "${ENABLE_GSAMPLE:-0}" = 1 ] && ENGINE_ARGS+=(--setenv DSGB10_GSAMPLE=1)
-[ "${ENABLE_COPY:-0}" = 1 ] && ENGINE_ARGS+=(--setenv DSGB10_COPY=1)
+[ "${ENABLE_GSAMPLE:-1}" = 1 ] && ENGINE_ARGS+=(--setenv DSGB10_GSAMPLE=1 --setenv "DSGB10_GCOUPLE=${GCOUPLE:-0.8}")
+if [ "${ENABLE_COPY:-1}" = 1 ]; then
+  ENGINE_ARGS+=(
+    --setenv DSGB10_COPY=1
+    --setenv DSGB10_COPY_ROWS=64
+    --setenv DSGB10_COPY_SHARED=0
+    --setenv DSGB10_COPY_ENTER=32
+    --setenv DSGB10_COPY_SW=1
+    --setenv DSGB10_COPY_DELTA=1
+    --setenv DSGB10_EXACT_SOLO=136
+    --setenv DSGB10_NORM_EXACT=1
+    --setenv DSGB10_WIDE_EXACT=95
+    --setenv DSGB10_WIDE_EXACT_MT=2
+  )
+fi
 [ "${ENABLE_ENGRAM_PREFAULT:-0}" = 1 ] && ENGINE_ARGS+=(--engram-prefault)
 
 # Deterministic 64-hex asset epoch for durable ordinary image checkpoints

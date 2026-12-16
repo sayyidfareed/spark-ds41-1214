@@ -2,6 +2,7 @@
 // single-pass mHC, Attention, Indexer, Compressor, MoE, Engram, ParallelHead); docs/engine.md has the
 // per-step sequence and where each collective sits.
 #include "model/model.h"
+#include "common/hostwait.h"
 
 #include <algorithm>
 #include <climits>
@@ -15,6 +16,7 @@
 
 #include "attn/launch.h"
 #include "model/impl.h"
+#include "model/sample_rng.h"
 #include "model/prefill.h"
 #include "model/spec.h"
 #include "model/state.h"
@@ -1236,10 +1238,14 @@ const ops::SampleOut& Model::Impl::wait(uint64_t n) {
   if (n >= n_steps) die("model: wait for step %llu, %llu launched", (unsigned long long)n, (unsigned long long)n_steps);
   const ops::SampleOut& o = out_h[n % ops::kOutSlots];
   const uint32_t want = (uint32_t)n + 1;
+  // DSGB10_HOST_WFE & 1: park on the sample's seq word (the GPU's write wakes the core) instead of spinning
+  static const bool hw = hostwait::on(1);
+  static const uint32_t hw_ns = hostwait::env_ns("DSGB10_HOST_WFE_WAIT_NS", 1000000);
   for (;;) {
     const uint32_t s = __atomic_load_n(&o.seq, __ATOMIC_ACQUIRE);
     if (s == want) break;
     if ((int32_t)(s - want) > 0) die("model: the sample of step %llu was overwritten", (unsigned long long)n);
+    if (hw) hostwait::park(&o.seq, s, hw_ns);
   }
   n_done = std::max(n_done, n + 1);
   last_n = n;
@@ -1290,7 +1296,7 @@ static_assert(kVocabPart % kCertRowsCta == 0 && kMaxSessRows <= kCertRows, "cert
 // Block 0 clears the CTA mask and counts the step.
 __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x, const float* B, int R, int vocab0,
                                                   float* xn, comm::ArgMax* cand, uint8_t* mask, uint32_t* stats,
-                                                  float bscale) {
+                                                  float bscale, const ops::StepIn* in_d, bool sampled) {
   __shared__ float sv[1024];
   __shared__ int si[1024];
   const int b = blockIdx.x, t = threadIdx.x;
@@ -1319,10 +1325,27 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
   const float n = __int_as_float(si[0]);
   __syncthreads();
   const float* c = C + (size_t)b * kVocabPart;
+  bool use_gum = false;
+  float invT = 1.f;
+  uint64_t base = 0;
+  if (sampled && in_d) {
+    const ops::StepSamp& sp = in_d->samp[min(max(in_d->sess[b], 0), ops::kMaxSess - 1)];
+    if (sp.temperature > 0.f) {
+      use_gum = true;
+      invT = 1.f / sp.temperature;
+      base = ops::sample_mix64(sp.seed) ^ ((uint64_t)(uint32_t)in_d->pos[b] * 0x9E3779B97F4A7C15ull);
+    }
+  }
+  const float nscale = use_gum ? (n * invT * 1.0001f) : n;
+  const float eps = use_gum ? fmaxf(2e-3f, 2e-3f * invT) : 1e-3f;
   float m = -INFINITY;
   int mi = INT_MAX;
   for (int i = t; i < kVocabPart; i += 1024) {
-    const float lo = c[i] - n * B[i];
+    const float score =
+        use_gum
+            ? (c[i] * invT + ops::sample_gumbel(ops::sample_mix64(base + (uint64_t)(vocab0 + i) * 0xD1B54A32D192ED03ull)))
+            : c[i];
+    const float lo = score - nscale * B[i];
     if (lo > m) m = lo, mi = vocab0 + i;
   }
   sv[t] = m, si[t] = mi;
@@ -1330,36 +1353,56 @@ __global__ void __launch_bounds__(1024) k_cert_lo(const float* C, const bf16* x,
   if (t == 0) {
     for (int i = 1; i < 1024; ++i)
       if (sv[i] > m || (sv[i] == m && si[i] < mi)) m = sv[i], mi = si[i];
-    cand[b] = comm::ArgMax{m - 1e-3f, mi};
+    cand[b] = comm::ArgMax{m - eps, mi};
   }
 }
-// Row b: with g[b].v the largest lower bound over the ranks, a vocabulary row whose upper bound coarse + xn B reaches
-// it may hold the argmax: its CTA's mask byte is set. Every logit of the row becomes -inf; the masked exact GEMV then
-// writes the surviving CTAs' logits. A forced step, or a threshold or norm that is not finite, sets every CTA.
+// Row b: with g[b].v the largest lower bound over the ranks, a vocabulary row whose upper bound reaches
+// it may hold the argmax (or Gumbel-max when DSGB10_CERT=2 and T > 0): its CTA's mask byte is set. Every logit
+// of the row becomes -inf; the masked exact GEMV then writes the surviving CTAs' logits. A forced step, or a
+// threshold or norm that is not finite, sets every CTA. Bit-identical to the full BF16X head.
 __global__ void __launch_bounds__(1024) k_cert_mask(const float* C, const float* B, const float* xn,
                                                     const comm::ArgMax* g, int R, float* logits, uint8_t* mask,
-                                                    uint32_t* stats, int force) {
+                                                    uint32_t* stats, int force, const ops::StepIn* in_d, int vocab0,
+                                                    bool sampled) {
   const int b = blockIdx.x, t = threadIdx.x;
   if (b >= R) return;
   const float T = g[b].v, n = xn[b];
   const bool forced = force > 0 && stats[0] % (uint32_t)force == 0;
-  const bool all = forced || !(fabsf(T) < INFINITY) || !(n < INFINITY);
   if (b == 0 && t == 0 && forced) stats[6] += 1;
+  bool use_gum = false;
+  float invT = 1.f;
+  uint64_t base = 0;
+  if (sampled && in_d) {
+    const ops::StepSamp& sp = in_d->samp[min(max(in_d->sess[b], 0), ops::kMaxSess - 1)];
+    if (sp.temperature > 0.f) {
+      use_gum = true;
+      invT = 1.f / sp.temperature;
+      base = ops::sample_mix64(sp.seed) ^ ((uint64_t)(uint32_t)in_d->pos[b] * 0x9E3779B97F4A7C15ull);
+    }
+  }
+  const float nscale = use_gum ? (n * invT * 1.0001f) : n;
+  const float eps = use_gum ? fmaxf(2e-3f, 2e-3f * invT) : 1e-3f;
+  const bool all = forced || !(fabsf(T) < INFINITY) || !(n < INFINITY) || !(nscale < INFINITY);
   const float* c = C + (size_t)b * kVocabPart;
   float* l = logits + (size_t)b * kVocabPart;
   for (int i = t; i < kVocabPart; i += 1024) {
     l[i] = -INFINITY;
-    if (all || !(c[i] + n * B[i] + 1e-3f < T)) mask[i / kCertRowsCta] = 1;
+    const float score =
+        use_gum
+            ? (c[i] * invT + ops::sample_gumbel(ops::sample_mix64(base + (uint64_t)(vocab0 + i) * 0xD1B54A32D192ED03ull)))
+            : c[i];
+    if (all || !(score + nscale * B[i] + eps < T)) mask[i / kCertRowsCta] = 1;
   }
 }
-// DSGB10_CERT_CHECK: row b's maximum and its lowest id in the certified logits against the full head's (l2). The token
-// is the best (max, lowest id) over the ranks, so the certified step gives the full head's token when on every rank
-// the two agree, or the full head's maximum of this rank is below the threshold g[b].v (a lower bound of some logit, so
-// this rank does not hold the winner under either head). Anything else counts in stats[2]; stats[7] counts the rows
-// where this rank's two maxima agree. Also the largest |coarse - exact| / (xn B) (stats[4], float bits), the CTAs set.
+// DSGB10_CERT_CHECK: row b's argmax (or Gumbel-max when sampled) in the certified logits against the full head's (l2).
+// The token is the best (max, lowest id) over the ranks, so the certified step gives the full head's token when on
+// every rank the two agree, or the full head's maximum of this rank is below the threshold g[b].v (a lower bound of
+// some score, so this rank does not hold the winner under either head). Anything else counts in stats[2]; stats[7]
+// counts the rows where this rank's two maxima agree. Also the largest |coarse - exact| / (xn B) (stats[4]), CTAs set.
 __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const float* l2, const float* C, const float* B,
                                                      const float* xn, int R, const uint8_t* mask, uint32_t* stats,
-                                                     const comm::ArgMax* g) {
+                                                     const comm::ArgMax* g, const ops::StepIn* in_d, int vocab0,
+                                                     bool sampled) {
   __shared__ float sv[1024], sw[1024], sr[1024];
   __shared__ int si[1024], sj[1024];
   const int b = blockIdx.x, t = threadIdx.x;
@@ -1377,6 +1420,17 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
     __syncthreads();
   }
   if (b >= R) return;
+  bool use_gum = false;
+  float invT = 1.f;
+  uint64_t base = 0;
+  if (sampled && in_d) {
+    const ops::StepSamp& sp = in_d->samp[min(max(in_d->sess[b], 0), ops::kMaxSess - 1)];
+    if (sp.temperature > 0.f) {
+      use_gum = true;
+      invT = 1.f / sp.temperature;
+      base = ops::sample_mix64(sp.seed) ^ ((uint64_t)(uint32_t)in_d->pos[b] * 0x9E3779B97F4A7C15ull);
+    }
+  }
   const float* a = logits + (size_t)b * kVocabPart;
   const float* e = l2 + (size_t)b * kVocabPart;
   const float* c = C + (size_t)b * kVocabPart;
@@ -1384,8 +1438,12 @@ __global__ void __launch_bounds__(1024) k_cert_check(const float* logits, const 
   float m1 = -INFINITY, m2 = -INFINITY, rt = 0.f;
   int i1 = INT_MAX, i2 = INT_MAX;
   for (int i = t; i < kVocabPart; i += 1024) {
-    if (a[i] > m1) m1 = a[i], i1 = i;
-    if (e[i] > m2) m2 = e[i], i2 = i;
+    const float gn =
+        use_gum ? ops::sample_gumbel(ops::sample_mix64(base + (uint64_t)(vocab0 + i) * 0xD1B54A32D192ED03ull)) : 0.f;
+    const float v1 = use_gum ? (a[i] > -INFINITY ? a[i] * invT + gn : -INFINITY) : a[i];
+    const float v2 = use_gum ? (e[i] * invT + gn) : e[i];
+    if (v1 > m1) m1 = v1, i1 = i;
+    if (v2 > m2) m2 = v2, i2 = i;
     rt = fmaxf(rt, fabsf(c[i] - e[i]) / (n * B[i]));
   }
   sv[t] = m1, si[t] = i1, sw[t] = m2, sj[t] = i2, sr[t] = rt;
@@ -1410,16 +1468,19 @@ void Model::Impl::cert_head(int R) {
   dsk::rmsnorm(yraw, norm_w, R, kDim, kNormEps, hfin, nullptr, nullptr, st);
   dsk::gemv_fp8w_f32(hfin, R, cert.h8, cert.h8s, kVocabPart, kDim, cert.clog, dsk::GemvCfg{2, 1, 8}, st);
   attn::launch(k_cert_lo, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const bf16*)hfin,
-               (const float*)cert.B, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask, cert.stats, cert.bscale);
+               (const float*)cert.B, R, kVocabPart * rank, cert.xn, cert.cand, cert.mask, cert.stats, cert.bscale,
+               (const ops::StepIn*)in_d, cert.sampled);
   comm::argmax_rows(ch, cert.cand, cert.gcand, kCertRows, st);  // COLLECTIVE: each row's threshold over the ranks
   attn::launch(k_cert_mask, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)cert.clog, (const float*)cert.B,
-               (const float*)cert.xn, (const comm::ArgMax*)cert.gcand, R, logits, cert.mask, cert.stats, cert.force);
+               (const float*)cert.xn, (const comm::ArgMax*)cert.gcand, R, logits, cert.mask, cert.stats, cert.force,
+               (const ops::StepIn*)in_d, kVocabPart * rank, cert.sampled);
   dsk::gemv_bf16x_norm_masked(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, logits, chead, cert.mask, st);
   if (cert.check) {
     dsk::gemv_bf16x_norm(yraw, norm_w, kNormEps, R, head, kVocabPart, kDim, cert.logits2, nullptr, chead, st);
     attn::launch(k_cert_check, dim3(kCertRows), dim3(1024), 0, st, false, (const float*)logits, (const float*)cert.logits2,
                  (const float*)cert.clog, (const float*)cert.B, (const float*)cert.xn, R, (const uint8_t*)cert.mask,
-                 cert.stats, (const comm::ArgMax*)cert.gcand);
+                 cert.stats, (const comm::ArgMax*)cert.gcand, (const ops::StepIn*)in_d, kVocabPart * rank,
+                 cert.sampled);
   }
 }
 
@@ -1428,8 +1489,10 @@ void Model::Impl::cert_head(int R) {
 // <= ||x|| B[v]: Cauchy-Schwarz on the residual, and each kernel's fp32 sums within K 2^-21 sum |w x| of the true dot.
 void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const uint8_t* s) {
   const char* e = getenv("DSGB10_CERT");
-  if (!e || atoi(e) == 0) return;
+  const int cm = e ? atoi(e) : 0;
+  if (cm == 0) return;
   if (getenv("DSGB10_RELAX") || getenv("DSGB10_RELAX_P")) die("model: DSGB10_CERT with a relaxed accept");
+  cert.sampled = (cm >= 2);
   double* acc = dalloc<double>((size_t)3 * kVocabPart);
   CUDA_CHECK(cudaMemsetAsync(acc, 0, (size_t)3 * kVocabPart * 8, st));
   dspark::head_fp8_bound(head_raw, q, s, acc, st);
@@ -1461,8 +1524,8 @@ void Model::Impl::cert_setup(const uint8_t* head_raw, const uint8_t* q, const ui
   cert.bscale = getenv("DSGB10_CERT_BSCALE") ? (float)atof(getenv("DSGB10_CERT_BSCALE")) : 1.f;
   if (!(cert.bscale >= 1.f)) die("model: DSGB10_CERT_BSCALE below 1");
   cert.on = true;
-  std::fprintf(stderr, "cert: rank %d: certified head on (FP8 coarse read; bound mean %.4f max %.4f; check %d force %d bscale %g)\n",
-               rank, sum / kVocabPart, mx, (int)cert.check, cert.force, cert.bscale);
+  std::fprintf(stderr, "cert: rank %d: certified head on (FP8 coarse read; sampled %d; bound mean %.4f max %.4f; check %d force %d bscale %g)\n",
+               rank, (int)cert.sampled, sum / kVocabPart, mx, (int)cert.check, cert.force, cert.bscale);
 }
 
 void Model::Impl::forward_rows(int R, int ctx, uint32_t flags, Sink* sink, int pos0) {

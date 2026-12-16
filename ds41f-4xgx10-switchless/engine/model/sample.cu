@@ -46,14 +46,7 @@ __device__ __forceinline__ void st_release_sys_u32(uint32_t* p, uint32_t v) {
   asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
 }
 
-__device__ __forceinline__ uint64_t mix64(uint64_t x) {
-  x ^= x >> 31;
-  x *= 0xBF58476D1CE4E5B9ull;
-  x ^= x >> 29;
-  x *= 0x94D049BB133111EBull;
-  x ^= x >> 32;
-  return x;
-}
+__device__ __forceinline__ uint64_t mix64(uint64_t x) { return sample_mix64(x); }
 __device__ __forceinline__ float unit(uint64_t h) { return sample_unit(h); }
 
 __device__ __forceinline__ bool better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
@@ -173,10 +166,12 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
       const float e[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
       for (int c = 0; c < 4; ++c) {
-        z += expf((e[c] - m) * invT);
+        if (e[c] > -INFINITY) z += expf((e[c] - m) * invT);
         if (!greedy) {
           const int id = vocab0 + 4 * i + c;
-          const float g = e[c] * invT - logf(-logf(unit(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull))));
+          const float g = e[c] > -INFINITY
+                              ? (e[c] * invT + sample_gumbel(mix64(base + (uint64_t)id * 0xD1B54A32D192ED03ull)))
+                              : -INFINITY;
           if (g > gv) gv = g, gi = id, gl = e[c];
         }
       }
@@ -351,7 +346,7 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
           float bg = -INFINITY;
           int bid = INT_MAX;
           for (int i = 0; i < keep; ++i) {
-            const float g = uv[i] * invT - logf(-logf(unit(mix64(base + (uint64_t)ui[i] * 0xD1B54A32D192ED03ull))));
+            const float g = uv[i] * invT + sample_gumbel(mix64(base + (uint64_t)ui[i] * 0xD1B54A32D192ED03ull));
             if (better(g, ui[i], bg, bid)) bg = g, bid = ui[i], pick = i;
           }
         } else {

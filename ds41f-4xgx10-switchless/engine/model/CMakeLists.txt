@@ -20,3 +20,7 @@ endif()
 # Host-only exhaustive open-interval and Gumbel endpoint regression.
 add_executable(sample_rng_test tests/sample_rng_test.cpp)
 target_include_directories(sample_rng_test PRIVATE ${CMAKE_SOURCE_DIR})
+
+# Host-only property test for DSGB10_CERT=2 Cauchy-Schwarz Gumbel-max pruning and ARMv9 WFET host waits.
+add_executable(cert2_wfet_test tests/cert2_wfet_test.cpp)
+target_include_directories(cert2_wfet_test PRIVATE ${CMAKE_SOURCE_DIR})
