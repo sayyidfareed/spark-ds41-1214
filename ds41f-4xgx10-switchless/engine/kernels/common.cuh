@@ -297,7 +297,7 @@ __device__ __forceinline__ void router_row(const float* logits, const float* bia
       const int oe = __shfl_xor_sync(0xffffffffu, be, o);
       if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
     }
-    ids[k] = be;
+    ids[k] = be < E ? be : (k < E ? k : 0);
     float s = 0.f;
 #pragma unroll
     for (int j = 0; j < kPer; ++j)
@@ -352,7 +352,7 @@ __device__ __forceinline__ void router_row_oea(const float* logits, const float*
       const int oe = __shfl_xor_sync(0xffffffffu, be, o);
       if (ov > bv || (ov == bv && oe < be)) bv = ov, be = oe;
     }
-    ids[k] = be;
+    ids[k] = be < E ? be : (k < E ? k : 0);
     float s = 0.f;
 #pragma unroll
     for (int j = 0; j < kPer; ++j)

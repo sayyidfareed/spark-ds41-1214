@@ -375,7 +375,8 @@ __global__ void __launch_bounds__(kThreads) k_sample(comm::DevChannel ch, const 
         }
       }
       o.row[b] = SampleRow{tok, lp, val, fl};
-      fb[b] = tok;
+      // Keep raw OOB tok in o.row so host ends the request kError; clamp device feedback to prevent OOB embed read.
+      fb[b] = (tok >= 0 && tok < kVocab) ? tok : 0;
       for (int i = 0; i < n_top; ++i) {
         o.top_id[b][i] = i < nu ? ui[i] : -1;
         o.top_lp[b][i] = i < nu ? uv[i] * invT - logZ : -INFINITY;

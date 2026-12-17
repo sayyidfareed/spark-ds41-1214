@@ -7,7 +7,17 @@
 
 namespace srv::weave {
 
-constexpr uint64_t kWaitedEvery = 4;  // every fourth chunk is the longest-waiting read's
+// A span ending at the confirmed restart point is already in KV. A partial hit
+// still installs image rows in the model shared by all reads.
+constexpr bool needs_image_rows(uint32_t start, uint32_t rows, int pos) {
+  return uint64_t(start) + rows > uint64_t(pos);
+}
+
+constexpr bool can_interleave(int weave_ms, bool ced, bool owns_images) {
+  return weave_ms > 0 && ced && !owns_images;
+}
+
+constexpr uint64_t kWaitedEvery = 4;  // every fourth chunk is the read's that arrived first
 
 // A prompt read in progress, as the decisions see it.
 struct Entry {
@@ -15,18 +25,17 @@ struct Entry {
   int n = 0, pos = 0;   // the prompt's positions; the next to read
   bool ced = false;     // a CED read: its sampling chunk replays the last `replay` positions its chunks kept
   bool again = true;    // its next chunk comes right after this one, as far as the server can tell
-  uint64_t picked = 0;  // the count of chunks given when it last had one
 };
 
 // The read that has chunk number `no`, of the reads in progress: the one with the fewest rows left (a short
-// prompt is not held up by a long one); every kWaitedEvery-th chunk the one that waited longest for one
-// (every read keeps going whatever arrives).
+// prompt is not held up by a long one); every kWaitedEvery-th chunk the one that arrived first (it ends
+// within kWaitedEvery times its chunks whatever arrives, then the next one does).
 template <class It>
 It pick(It first, It last, uint64_t no) {
   It it = first;
   const bool waited = no % kWaitedEvery == 0;
   for (It k = first; k != last; ++k)
-    if (waited ? k->picked < it->picked : k->n - k->pos < it->n - it->pos) it = k;
+    if (waited ? k->serial < it->serial : k->n - k->pos < it->n - it->pos) it = k;
   return it;
 }
 
@@ -66,12 +75,8 @@ struct Sched {
   bool decode_due = false;  // a chunk ran since the last run: a run is next, else a chunk (chunk_to)
   Last pf;
 
-  // A read begins. It has waited for a chunk from now on: a new read never passes for the one that waited
-  // longest, or reads that keep arriving would take every chunk of the longest-waiting read's.
-  void admit(Entry& e) {
-    e.serial = ++reads;
-    e.picked = picks;
-  }
+  // A read begins.
+  void admit(Entry& e) { e.serial = ++reads; }
   // The requests decoding had a run (one that a new request cut short does not count), with reads in
   // progress or without: a read that arrives after it has its first chunk before their next.
   void ran() { decode_due = false; }
@@ -80,7 +85,6 @@ struct Sched {
   template <class It>
   It chunk_to(It first, It last, int chunk_rows) {
     const It it = pick(first, last, ++picks);
-    it->picked = picks;
     it->pos += chunk_rows;
     it->again = it->pos < it->n && pick(first, last, picks + 1) == it;
     it->pos -= chunk_rows;

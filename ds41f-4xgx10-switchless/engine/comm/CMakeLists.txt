@@ -11,3 +11,7 @@ target_link_libraries(dsgb10_comm_test PUBLIC ibverbs CUDA::cuda_driver pthread)
 
 add_executable(ring_test tests/ring_test.cu)
 target_link_libraries(ring_test PRIVATE dsgb10_comm_test)
+add_executable(flag_order_test tests/flag_order_test.cpp)
+target_include_directories(flag_order_test PRIVATE ${CMAKE_SOURCE_DIR})
+add_executable(peers_model tests/peers_model.cpp)
+target_include_directories(peers_model PRIVATE ${CMAKE_SOURCE_DIR})

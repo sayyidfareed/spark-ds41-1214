@@ -311,6 +311,7 @@ __global__ void __launch_bounds__(256) markov_kernel(int j, const int* ids, cons
   if (threadIdx.x == 0) {
     for (int i = 1; i < 8; ++i)
       if (better(red[i].v, red[i].id, b.v, b.id)) b = red[i];
+    if (b.id < 0 || b.id >= kVocab) b.id = 0;
     cand[j * cs + q] = b;
     *counter = 0;
   }

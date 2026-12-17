@@ -61,6 +61,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -134,7 +135,8 @@ struct Conn {
   const bool secure;
   std::atomic<bool> dead{false};
   std::mutex mu;
-  std::set<uint64_t> cancel;  // CANCELs received (ids are per connection)
+  std::set<uint64_t> cancel;      // CANCELs received (ids are per connection)
+  std::deque<uint64_t> cancel_q;  // FIFO eviction order so active cancels are never wiped wholesale
   explicit Conn(int f, bool sec = false) : fd(f), secure(sec) {}
   ~Conn() { close(fd); }
   void kill() {
@@ -350,8 +352,13 @@ class Io {
       if (p.size() < sizeof x) return false;
       std::memcpy(&x, p.data(), sizeof x);
       std::lock_guard<std::mutex> l(c->mu);
-      if (c->cancel.size() > 4096) c->cancel.clear();  // ids of requests long gone
-      c->cancel.insert(x.req_id);
+      if (c->cancel.insert(x.req_id).second) {
+        c->cancel_q.push_back(x.req_id);
+        while (c->cancel_q.size() > 4096) {
+          c->cancel.erase(c->cancel_q.front());
+          c->cancel_q.pop_front();
+        }
+      }
     } else if (h.type == fe::kRelease) {
       if (c->secure) return true;  // secure frontend never owns retained ordinary sessions
       fe::Release x;
@@ -582,6 +589,8 @@ struct Flight {
   double t_done = 0;                 // early DONE time; the flight still owns its session
   uint32_t why_done = 0;
   int turn = 0;  // tokens of its turn decoded so far, when the interleave cut the turn into several runs
+  bool sample_failed = false;        // a row came back outside [0, kVocab): end kError, drop session
+  std::string err;                   // DONE error text when ending in fe::kError
 };
 
 // A prompt read in progress (docs/batching.md, the prefill interleave): a flight's first run, or the resume
@@ -597,6 +606,7 @@ struct Read : weave::Entry {
   Turn resumed;               // a resume's split (the log splits a request's first run)
   double t0 = 0;              // its start
   int q = 0;                  // the restart point: it reads [q, n)
+  bool owns_images = false;   // this read installed model-wide image rows on the ranks
   int slot = -1;
   bool all_pf = true;
   int src_pf = 0;             // WARM: the source's prefill frontier
@@ -867,11 +877,12 @@ class Server {
 
   // Operations that move session x's working state (its slot's) into the store: its compressed caches as
   // far as its history goes, and its end snapshot. They act on its slot (the command's).
-  void persist_ops(Session& x, std::vector<StateOp>& v) {
+  // `fork_restores_end`: a fork on x's line restores x's older end bookmark in the same command, so keep it.
+  void persist_ops(Session& x, std::vector<StateOp>& v, bool fork_restores_end = false) {
     const int E = (int)x.hist.size();
     const model::Model::StateInfo info = m_.state_info(x.h);
     if (info.saved < E) v.push_back({kStSave, x.h, info.saved, E});
-    if (info.end_pos != E) {
+    if (info.end_pos != E && !fork_restores_end) {
       v.push_back({kStSnapEnd, x.h, E, 0});
       x.end_lo = x.lo, x.end_clo = x.clo, x.end_w = x.w, x.end_dec_lo = x.dec_lo;
     }
@@ -1591,6 +1602,19 @@ class Server {
     io_.send(rq.conn, f.take());
   }
 
+  // Send one sampled token; if out of vocabulary (e.g. all-NaN logits), fail closed without sending it.
+  bool emit_token(Flight& f, const model::SampleOut& o, int row) {
+    const int32_t t = o.row[row].token;
+    if (t < 0 || t >= model::kVocab) {
+      f.sample_failed = true;
+      f.err = "the engine could not sample a token: non-finite logits";
+      return false;
+    }
+    tokens(f.rq, o, row);
+    f.out.push_back(t);
+    return true;
+  }
+
   void done(const Request& rq, uint32_t reason, uint32_t cached, uint32_t sent, double t_start, double t_first,
             std::string err = "") {
     // cut short by the server's stop, an answer is an error to its client, not a finished one
@@ -1649,7 +1673,8 @@ class Server {
       err = "invalid image session lineage";
     else if (h.max_new_tokens < 1) err = "max_new_tokens 0";
     else if (f.rq.stop.size() > (size_t)kMaxStop) err = "more than " + std::to_string(kMaxStop) + " stop ids";
-    else if (!(h.temperature >= 0.f) || !(h.top_p > 0.f && h.top_p <= 1.f)) err = "bad sampling parameters";
+    else if (!std::isfinite(h.temperature) || h.temperature < 0.f || !std::isfinite(h.top_p) || !(h.top_p > 0.f && h.top_p <= 1.f))
+      err = "bad sampling parameters";
     for (const int32_t t : f.rq.prompt)
       if (err.empty() && (t < 0 || t >= model::kVocab)) err = "token id out of range";
     for (size_t i = 0, end = 0; err.empty() && i < f.rq.spans.size(); ++i) {  // vision: spans in order, all image ids
@@ -1665,11 +1690,15 @@ class Server {
       if (secure_req) secure_zero_request(f.rq);
       return;
     }
-    f.sp.temperature = h.temperature;
+    // DeepSeek reference floor: logits / max(T, 1e-5); 0 stays greedy. Applied once at admission so
+    // k_sample, CERT=2 certified head, and DSpark all observe the identical temperature.
+    constexpr float kMinTemperature = 1e-5f;
+    const float eff_temp = (h.temperature > 0.f && h.temperature < kMinTemperature) ? kMinTemperature : h.temperature;
+    f.sp.temperature = eff_temp;
     f.sp.top_p = h.top_p;
     // couple (DSGB10_GSAMPLE): the Gumbel-path bit rides in top_k (model.h); without the variable this is the old value
     // (a top-k of 2^30 or more keeps every token either way)
-    f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (1u << 30) - 1), h.temperature, h.top_p,
+    f.sp.top_k = model::gsample_top_k((int32_t)std::min<uint32_t>(h.top_k, (1u << 30) - 1), eff_temp, h.top_p,
                                       (h.flags & fe::kFlagSeed) != 0);
     f.sp.n_top = (h.flags & fe::kFlagLogprobs) ? (int32_t)std::min<uint32_t>(h.n_top_logprobs, model::ops::kTopLogprobs) : 0;
     // stack4: a request that wants logprobs keeps the full head (the certified head gives the argmax, not the partition sum)
@@ -1695,7 +1724,7 @@ class Server {
   // (strict single-pass isolation), one with images (their spans are the model's until the read ends),
   // any with the interleave off. Without CED (--exact) every read runs whole too.
   bool whole(const Read& r) const {
-    return o_.weave_ms <= 0 || !o_.ced || is_secure_req(r.f.rq) || !r.f.rq.spans.empty() || r.n - r.q <= o_.prefill_rows;
+    return !weave::can_interleave(o_.weave_ms, o_.ced, r.owns_images) || is_secure_req(r.f.rq) || r.n - r.q <= o_.prefill_rows;
   }
 
   // With reads in progress: a chunk of one of them, then a run of the requests decoding that the
@@ -1994,7 +2023,7 @@ class Server {
     std::vector<StateOp> v;
     if (slot_[s] && slot_[s] != h.session_id) {  // the slot's session (a fork's base too) keeps its state in the store
       if (Session* y = find(slot_[s])) {
-        persist_ops(*y, v);
+        persist_ops(*y, v, src_live && y == src && pl.how == kEnd);
         y->slot = -1;
       }
       slot_[s] = 0;
@@ -2115,7 +2144,7 @@ class Server {
         set_prediction(s, f.rq.pred.data(), c.n_pred);
       }
       if (disk_source.h) state({{kStFree, disk_source.h, 0, 0}});
-      if (!f.rq.spans.empty()) images(f.rq, q);
+      r.owns_images = !f.rq.spans.empty() && images(f.rq, q);
       tu.ops_ms = 1e3 * (now_s() - (resume ? t0 : f.t_start));
     }
     r.n = n, r.q = r.pos = q, r.slot = s, r.ced = ced;
@@ -2158,7 +2187,7 @@ class Server {
           c.snaps[c.n_snaps++] = sn;  // none that the prompt's end would thin at once
       wd_.started = now_s();
       bool img = false;  // vision: rows of an image span take the chunk path (the step path has no injection)
-      for (const fe::ImageSpan& sp : f.rq.spans) img = img || (int)(sp.start + sp.rows) > pos;
+      for (const fe::ImageSpan& sp : f.rq.spans) img = img || weave::needs_image_rows(sp.start, sp.rows, pos);
       // WARM: a prompt's remainder keeps the prefill path. INTEG: except a prompt of at most --small-rows positions, which a
       // cold run computes as one decode step (so with the level on, a cold short prompt still gives today's reply)
       const bool step_ok = resume || lvl < 1 || n <= o_.small_rows;
@@ -2228,7 +2257,8 @@ class Server {
     if (!resume && !r.secure && r.idle_s >= 0.005)
       std::printf("serve: req %llu read: %d rows in %d chunks, %.1f ms between them (other requests' reads and "
                   "decode steps)\n", (unsigned long long)h.req_id, pos - q, tu.chunks, 1e3 * r.idle_s);
-    if (!f.rq.spans.empty()) {  // vision: the spans are for this prompt's chunks only
+    if (r.owns_images) {  // only the installing read clears the shared rows, including on cancel
+      r.owns_images = false;
       Cmd c{};
       c.op = kCmdImages;
       c.n = 0;
@@ -2253,8 +2283,10 @@ class Server {
 
     // ---- the token, the next to feed; then the last chunk's tail drains
     const int32_t tok0 = r.first.row[r.first_row].token;
-    tokens(f.rq, r.first, r.first_row);
-    f.out.push_back(tok0);
+    if (!emit_token(f, r.first, r.first_row)) {
+      drain();
+      return ended(f, fe::kError);
+    }
     drain();
     tu.ops_gpu_ms = r.ops_gpu_ms;
     if (tu.pending) tu.add_split(m_);  // the last chunk's
@@ -2276,10 +2308,11 @@ class Server {
   }
 
   // PR #9's suffix-only image transfer. The first unreused span can straddle q.
-  void images(const Request& rq, int q) {
+  // Returns true only when this read installed shared model-wide image rows on the ranks.
+  bool images(const Request& rq, int q) {
     size_t skipped_rows = 0;
     const size_t first = image_prefix::suffix(rq.spans, q, skipped_rows);
-    if (first == rq.spans.size()) return;
+    if (first == rq.spans.size()) return false;
     const double t0 = now_s();
     Cmd c{};
     c.op = kCmdImages;
@@ -2297,6 +2330,7 @@ class Server {
     m_.set_images(c.n, lh.data(), lh.data() + c.n, rows.data());
     std::printf("serve: req %llu images: %d of %zu spans, %zu rows, sent to every rank in %.1f ms\n",
                 (unsigned long long)rq.h.req_id, c.n, rq.spans.size(), rows.size() / fe::kImageDim, 1e3 * (now_s() - t0));
+    return true;
   }
 
   bool ended(Flight& f, uint32_t why) {
@@ -2397,10 +2431,16 @@ class Server {
       ws_.ran();
       if (reads_.empty() && !rot_.empty() && unix_now() - rot_wait_log_ >= 10.0) {
         int mx = 0;
-        for (const Flight& f : rot_) mx = std::max(mx, need_clamped(f.rq));
+        size_t ord = 0;
+        for (const Flight& f : rot_) {
+          if (is_secure_req(f.rq)) continue;
+          ++ord;
+          mx = std::max(mx, need_clamped(f.rq));
+        }
         rot_wait_log_ = unix_now();
-        std::printf("serve: %zu request(s) wait in the rotation: no slot fits (need up to %d positions, the biggest slot holds %d)\n",
-                    rot_.size(), mx, m_.slot_ctx(0));
+        if (ord > 0)
+          std::printf("serve: %zu request(s) wait in the rotation: no slot fits (need up to %d positions, the biggest slot holds %d)\n",
+                      ord, mx, m_.slot_ctx(0));
       }
       return false;
     }
@@ -2475,8 +2515,11 @@ class Server {
         ctl = cancel = true;
         return;
       }
-      tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
-      f.out.push_back(o.row[row].token);
+      if (!emit_token(f, o, row)) {
+        if (!ctl) m_.set_ctl(1);
+        ctl = cancel = true;
+        return;
+      }
       if (!token_budget && !ctl && io_.submit_waiting() && admissible()) {  // a new request's prefill
         m_.set_ctl(1);
         ctl = pause = true;
@@ -2497,8 +2540,9 @@ class Server {
       S->hist.insert(S->hist.end(), samples.begin(), samples.begin() + std::max(0, e.fed - 1));
     }
     // a pause's last token may be a stop id (the control word ends the loop before it checks them)
-    const uint32_t why = cancel || (e.why == kEndCancel && !pause) ? fe::kCancelled
-                         : e.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
+    const uint32_t why = f.sample_failed ? fe::kError
+                         : cancel || (e.why == kEndCancel && !pause) ? fe::kCancelled
+                         : e.why == kEndStop || (!f.out.empty() && stop_id(f, f.out.back())) ? fe::kStop
                          : e.why == kEndContext                          ? fe::kContext
                          : (int)f.out.size() >= max_new                  ? fe::kLength
                          : pause                                         ? kPaused
@@ -2554,7 +2598,7 @@ class Server {
     auto end_now = [&](Flight& f, uint32_t reason) {
       f.t_done = now_s();
       f.why_done = reason;
-      done(f.rq, reason, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first);
+      done(f.rq, reason, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, f.err);
       finished_early = true;
     };
     const OnBatch cb = [&](int k, const model::SampleOut& o, int row) {
@@ -2570,8 +2614,13 @@ class Server {
         end_now(f, fe::kCancelled);
       } else {
         const int32_t t = o.row[row].token;
-        tokens(f.rq, o, row);  // a paused request's last tokens too: the session holds them
-        f.out.push_back(t);
+        if (!emit_token(f, o, row)) {
+          cancel[k] = 1;
+          m_.set_ctl(ctl |= 1u << e[k].slot);
+          if (early) end_now(f, fe::kError);
+          if (!(ctl & kCtlPause) && (io_.submit_waiting() || !wait_.empty())) m_.set_ctl(ctl |= kCtlPause);
+          return;
+        }
         const bool stop = stop_id(f, t);
         ends = stop || (int)f.out.size() >= (int)f.rq.h.max_new_tokens;
         if (early && ends) end_now(f, stop ? fe::kStop : fe::kLength);
@@ -2616,8 +2665,9 @@ class Server {
         S[k]->hist.insert(S[k]->hist.end(), samples[k].begin(), samples[k].begin() + std::max(0, x.fed - 1));
       }
       const int max_new = (int)f.rq.h.max_new_tokens;
-      why[k] = cancel[k] || x.why == kEndCancel                ? fe::kCancelled
-               : x.why == kEndStop || stop_id(f, f.out.back()) ? fe::kStop
+      why[k] = f.sample_failed                                 ? fe::kError
+               : cancel[k] || x.why == kEndCancel              ? fe::kCancelled
+               : x.why == kEndStop || (!f.out.empty() && stop_id(f, f.out.back())) ? fe::kStop
                : x.why == kEndContext                          ? fe::kContext
                : (int)f.out.size() >= max_new                  ? fe::kLength
                : x.why == kEndPause                            ? kPaused
@@ -2627,7 +2677,8 @@ class Server {
       char b[64];
       std::snprintf(b, sizeof b, "%s%llu %d %s", k ? ", " : "", (unsigned long long)f.rq.h.req_id, x.sampled,
                     why[k] == kPaused ? "paused" : why[k] == kTurn ? "turn" : why[k] == fe::kStop ? "stop"
-                    : why[k] == fe::kLength ? "length" : why[k] == fe::kCancelled ? "cancelled" : "context");
+                    : why[k] == fe::kLength ? "length" : why[k] == fe::kCancelled ? "cancelled"
+                    : why[k] == fe::kError ? "error" : "context");
       ends += b;
     }
     // the run for the log: its steps' median (g_t_wait: when each step's samples came); with drafts, the
@@ -2699,7 +2750,7 @@ class Server {
     char terminal_minute[64] = "";
     if (!secure_req && ordinary_image_miss_diagnostics_enabled())
       ordinary_terminal_minute(terminal_minute, std::chrono::system_clock::now());
-    if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first);
+    if (f.t_done <= 0) done(f.rq, why, (uint32_t)f.q, (uint32_t)f.out.size(), f.t_start, f.t_first, f.err);
     const bool cancelled = !f.rq.spans.empty() && Io::cancelled(f.rq);
     Io::forget(f.rq);
     const double t_end = now_s();
@@ -2708,7 +2759,7 @@ class Server {
     forget_evicted();
     Session* S = !released ? find(h.session_id) : nullptr;
     const int secure_slot = (secure_req && S) ? S->slot : -1;
-    if (secure_req) {
+    if (secure_req || f.sample_failed) {
       S = nullptr;
     } else if (S && S->image) {
       if (!cancelled && (why == fe::kStop || why == fe::kLength || why == fe::kContext) && image_cache_enabled(f.rq)) {
@@ -2759,7 +2810,7 @@ class Server {
                 1e3 * (f.t_first > 0 ? f.t_first - f.t_start : 0.0),
                 (h.n_prompt - f.q) / std::max(1e-9, f.t_first - f.t_start), f.out.size(), 1e3 * t_dec,
                 f.decoded / std::max(1e-9, t_dec),
-                why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : "context",
+                why == fe::kStop ? "stop" : why == fe::kLength ? "length" : why == fe::kCancelled ? "cancelled" : why == fe::kError ? "error" : "context",
                 m_.state_bytes() / 1048576.0, S ? (int)S->hist.size() : 0, si.bytes / 1048576.0, si.snaps.size(), sl, terminal_minute);
     const Turn& u = f.tu;
     std::printf("serve: req %llu turn: state ops %.1f ms (GPU %.1f), %d chunks: layers 0-19 %.1f ms, replay %.1f ms, "
