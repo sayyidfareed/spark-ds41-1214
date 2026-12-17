@@ -134,7 +134,9 @@
 #include "dspark/dspark.h"
 #include "engram/engram.h"
 #include "model/model.h"
+#include <cuda_fp16.h>
 #include "server/cmd.h"
+#include "server/policy_hash.h"
 #include "server/durable_config.h"
 #include "server/golden.h"
 #include "server/serve.h"
@@ -265,6 +267,60 @@ bool in_git_tree(const std::string& dir) {
   return false;
 }
 
+
+// Offline full-vocabulary FP16 log-probability writer for --mode batch --batch-tf --kl-out FILE.
+// Never reachable from --mode serve or the secure port.
+struct KlDumpSink final : model::Sink {
+  FILE* f = nullptr;
+  void write_exact(const void* data, size_t n) {
+    if (!f || std::fwrite(data, 1, n, f) != n) die("kl-out: write failed");
+  }
+  void open(const std::string& path, int sessions, int batch_rows, int steps) {
+    f = std::fopen(path.c_str(), "wb");
+    if (!f) die("kl-out: cannot open %s", path.c_str());
+    write_exact("BDSKL001", 8);
+    const int32_t hdr[4] = {model::kVocab, sessions, batch_rows, steps};
+    write_exact(hdr, sizeof hdr);
+  }
+  void write_seq_meta(int ctx, bool ced, const int32_t* toks, int n) {
+    uint64_t h = server::kFnvOffset;
+    for (int i = 0; i < n; ++i) h = (h ^ static_cast<uint32_t>(toks[i])) * server::kFnvPrime;
+    const int32_t meta[2] = {ctx, ced ? 1 : 0};
+    write_exact(meta, sizeof meta);
+    write_exact(&h, sizeof h);
+  }
+  void fill(int, const char*, int, int, void*, size_t) override {}
+  void tensor(int, const char*, int, int, const void*, size_t) override {}
+  void logits(int, int rows, const float* x) override {
+    constexpr int V = model::kVocab;
+    std::vector<__half> out(V);
+    for (int r = 0; r < rows; ++r) {
+      const float* row = x + static_cast<size_t>(r) * V;
+      float mx = row[0];
+      for (int i = 1; i < V; ++i) if (row[i] > mx) mx = row[i];
+      // Blocked FP32 sum keeps long low-probability tails accurate.
+      double sum = 0.0;
+      for (int j = 0; j < V; j += 256) {
+        float blk = 0.f;
+        const int end = std::min(V, j + 256);
+        for (int i = j; i < end; ++i) blk += std::exp(row[i] - mx);
+        sum += static_cast<double>(blk);
+      }
+      const float lse = mx + static_cast<float>(std::log(sum));
+      for (int i = 0; i < V; ++i) out[i] = __float2half_rn(row[i] - lse);
+      write_exact(out.data(), out.size() * sizeof(__half));
+    }
+  }
+  void close() {
+    if (f) {
+      if (std::fflush(f) != 0) die("kl-out: flush failed");
+      std::fclose(f);
+      f = nullptr;
+    }
+  }
+  ~KlDumpSink() { if (f) std::fclose(f); }
+};
+
 struct Args {
   std::string fleet;  // the fleet file ("": fleet.conf beside this executable)
   int rank = -1;
@@ -285,6 +341,7 @@ struct Args {
   std::string batch;             // --mode batch: the sessions' contexts
   bool batch_tf = false;         // --mode batch: teacher-forced, batch_rows rows of each session per step
   int batch_rows = 1;
+  std::string kl_out;          // --mode batch --batch-tf --kl-out FILE (offline only)
   std::string tree_probe;        // --mode spectf, EXPERIMENT: the probe's records
   int tree_sib = 0;
   std::string seq_list, route_file, props;  // EXPERIMENT (spectf, generate --loop): prompt-lookup drafts
@@ -419,6 +476,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--batch") a.batch = val();
     else if (s == "--batch-tf") a.batch_tf = true;
     else if (s == "--batch-rows") a.batch_rows = std::atoi(val().c_str());
+    else if (s == "--kl-out") a.kl_out = val();
     else if (s == "--slice") a.slice = std::atoi(val().c_str());
     else if (s == "--weave-ms") a.weave_ms = std::atoi(val().c_str());
     else if (s == "--snap-all") a.snap_all = true;
@@ -519,6 +577,8 @@ Args parse(int argc, char** argv) {
   if (a.mode == "spectf") a.spec = true;
   if ((!a.tree_probe.empty() || a.tree_sib) && (a.mode != "spectf" || a.tree_probe.empty() || a.tree_sib < 0))
     die("--tree-probe FILE [--tree-sib N]: --mode spectf only");
+  if (!a.kl_out.empty() && !(a.mode == "batch" && a.batch_tf))
+    die("--kl-out requires --mode batch --batch-tf (never allowed in serve)");
   if (!a.seq_list.empty() && !(a.mode == "spectf" || (a.mode == "generate" && a.loop && a.big)))
     die("--seq-list FILE: --mode spectf, or generate --loop --big");
   if ((!a.route_file.empty() || !a.props.empty() || a.route_every || a.chain_every) &&
@@ -654,6 +714,20 @@ int main(int argc, char** argv) {
     ring2 = std::make_unique<comm::Ring>(r2);
   }
   std::printf("rank %d: ring up after %.1f s\n", a.rank, now_s() - t0);
+  {
+    // Verify all 4 ranks share identical DSGB10_* / CF_MLP policy before loading weights.
+    // Exchanges only the 64-bit hash; never logs or transmits environment values.
+    const uint64_t my_ph = server::process_policy_hash();
+    uint64_t all_ph[4] = {};
+    ring.allgather_host(&my_ph, all_ph, sizeof my_ph);
+    for (int r = 1; r < comm::kRanks; ++r) {
+      if (all_ph[r] != all_ph[0]) {
+        die("policy mismatch: rank %d env policy hash %016llx != rank 0 %016llx (ensure DSGB10_* and CF_MLP match on all 4 ranks)",
+            r, (unsigned long long)all_ph[r], (unsigned long long)all_ph[0]);
+      }
+    }
+    if (a.rank == 0) std::printf("policy: all 4 ranks agree (hash %016llx)\n", (unsigned long long)all_ph[0]);
+  }
   // 3. weights (the DSpark blocks with --spec)
   dsw::WeightFile wf(a.weights, a.rank, comm::kRanks);  // refuses another rank's file
   dsw::LoadOptions lo;
@@ -1148,6 +1222,15 @@ int main(int argc, char** argv) {
       c.op = kCmdBatchTf;
       c.n = (int)e.size();
       c.rows = a.batch_rows;
+      KlDumpSink kl_sink;
+      model::Sink* kl_ptr = nullptr;
+      if (!a.kl_out.empty()) {
+        c.flags |= model::kFlagLogits;
+        kl_sink.open(a.kl_out, (int)ss.size(), a.batch_rows, a.steps);
+        for (size_t k = 0; k < ss.size(); ++k)
+          kl_sink.write_seq_meta(ss[k].ctx, ss[k].ced, toks.data(), ss[k].ctx + per);
+        kl_ptr = &kl_sink;
+      }
       bcast(ring, c);
       bcast_tf(ring, c, e, t, 0);
       const std::vector<float> ms = batch_tf_loop(m, c, e, t, wd, [&](int k, const model::SampleOut& o, int row) {
@@ -1158,7 +1241,8 @@ int main(int argc, char** argv) {
         s.bits.push_back(bits);
         s.hash = (s.hash ^ (uint32_t)o.row[row].token) * 1099511628211ull;
         s.hash = (s.hash ^ bits) * 1099511628211ull;
-      });
+      }, kl_ptr);
+      kl_sink.close();
       bcast(ring, Cmd{});  // stop
       if (const char* dp = getenv("DSGB10_TF_DUMP")) {  // wide64 test: every session's samples, one line each
         FILE* f = std::fopen(dp, "w");

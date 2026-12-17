@@ -16,6 +16,7 @@
 #include <cstring>
 #include <ctime>
 
+#include "model/l2_persist.h"
 #include "model/nvtx.h"
 #include "model/prefill.h"
 #include "model/spec_batch.h"
@@ -1003,6 +1004,7 @@ cudaGraphExec_t Model::Impl::spec_graph(int ctx) {
     CUDA_CHECK(cudaStreamBeginCaptureToGraph(st, cp.conditional.phGraph_out[i], nullptr, nullptr, 0, mode));
     forward_rows(R, ctx, 0, nullptr, 0);
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    apply_l2_persist_to_graph(st, cp.conditional.phGraph_out[i]);
     cert_cap = false;
   }
   mh_on = false;
@@ -1149,6 +1151,7 @@ cudaGraphExec_t Model::Impl::spec_batch_graph(int ctx, bool cg) {
     ops::sample(ch, logits, kVocabPart * rank, in_d, ctl_h, out_h, fb, samp_ctr, st, sp.ss,
                 R > kDecodeRows ? kMaxRows : kDecodeRows);
     CUDA_CHECK(cudaStreamEndCapture(st, &cap));
+    apply_l2_persist_to_graph(st, cp.conditional.phGraph_out[b]);
   }
   mh_on = false;
   size_t nodes = 0;

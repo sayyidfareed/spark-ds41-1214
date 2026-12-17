@@ -16,6 +16,8 @@
 
 #include "attn/launch.h"
 #include "model/impl.h"
+#include "kernels/prefill_index_cert.h"
+#include "model/l2_persist.h"
 #include "model/sample_rng.h"
 #include "model/prefill.h"
 #include "model/spec.h"
@@ -259,6 +261,7 @@ Model::Impl::Impl(int r, const Options& op) : rank(r), opt(op) {
   kstride = (kstride + attn::kScoreAlign - 1) / attn::kScoreAlign * attn::kScoreAlign;
 
   x = dalloc<bf16>((size_t)R * kHcDim);
+  configure_l2_persist(st, x, (size_t)R * kHcDim * sizeof(bf16));
   mid = dalloc<bf16>((size_t)R * kHcDim);
   y = dalloc<bf16>((size_t)R * kDim);
   yraw = dalloc<bf16>((size_t)R * kDim);
@@ -606,6 +609,7 @@ void Model::Impl::secure_clear_slot(int s) {
     if (!hh.empty()) explicit_bzero(hh.data(), hh.size() * sizeof(int32_t));
     hh.clear();
   }
+  dsk::idx_cert::clear_workspace(st);
   spec_use_slot(cur_unit);
   CUDA_CHECK(cudaStreamSynchronize(st));
 }
@@ -1270,6 +1274,7 @@ cudaGraphExec_t Model::Impl::graph(int R, int ctx) {
   forward(R, ctx, 0, nullptr, 0);
   g_xbody = false;
   CUDA_CHECK(cudaStreamEndCapture(st, &g));
+  apply_l2_persist_to_graph(st, g);
   cudaGraphExec_t e;
   CUDA_CHECK(cudaGraphInstantiate(&e, g, cudaGraphInstantiateFlagUseNodePriority));
   CUDA_CHECK(cudaGraphDestroy(g));

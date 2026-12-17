@@ -9,6 +9,7 @@ add_library(dsk_kernels STATIC
   prefill.cu
   prefill_attn.cu
   prefill_index.cu
+  prefill_index_cert.cu
   prefill_comp.cu
   prefill_mhc.cu
 )
@@ -31,3 +32,6 @@ target_link_libraries(bench_chain dsk_kernels dsattn)
 # lossless weight compression benches (docs/engine.md; stack5.md): bench only
 add_executable(bench_wcomp tests/bench_wcomp.cu)
 target_link_libraries(bench_wcomp dsk_kernels)
+
+add_executable(test_prefill_index_cert tests/test_prefill_index_cert.cu)
+target_link_libraries(test_prefill_index_cert dsk_kernels dsattn)

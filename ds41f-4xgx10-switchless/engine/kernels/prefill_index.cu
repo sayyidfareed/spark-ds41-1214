@@ -14,6 +14,7 @@
 #include "common/check.h"
 #include "kernels/pa_common.cuh"
 #include "kernels/prefill_attn.h"
+#include "kernels/prefill_index_cert.h"
 
 namespace dsk {
 namespace {
@@ -221,6 +222,12 @@ void index_score_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, a
 void index_topk_p(const attn::IndexQ& q, const int* pos, int rows, int ratio, attn::IndexKeys ik, int max_n, int batch,
                   uint16_t* keys, int keys_stride, int kmax, int* out_pos, uint16_t* out_key, uint16_t* bkeys,
                   int pool_k, int* pool_pos, uint16_t* pool_key, cudaStream_t s) {
+  if (!bkeys && idx_cert::env_prune_mode() > 0 && max_n >= idx_cert::env_min_n() && kmax == 512) {
+    if (idx_cert::run_certified_index_topk_p(q, pos, rows, ratio, ik, max_n, batch, keys, keys_stride, kmax,
+                                             out_pos, out_key, s)) {
+      return;
+    }
+  }
   for (int r0 = 0; r0 < rows; r0 += batch) {
     const int nr = std::min(batch, rows - r0);
     const attn::IndexQ qb{q.q + (size_t)r0 * kIdxHeads * 64, q.sc + (size_t)r0 * kIdxHeads, q.w + (size_t)r0 * kIdxHeads};

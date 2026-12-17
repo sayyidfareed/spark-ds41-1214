@@ -424,6 +424,11 @@ template <bool kBf16>
 void bulk(const DevChannel& ch, const void* in, void* out, size_t bytes, cudaStream_t st, int blocks) {
   if (bytes % 64 || !bytes) die("comm: bulk all-reduce of %zu bytes (a multiple of 64)", bytes);
   const uint32_t chunk = ch.cap & ~63u;
+  static const bool bulk_opt = [] {
+    const char* v = std::getenv("DSGB10_AR_BULK_OPT");
+    return v && std::atoi(v) == 1;
+  }();
+  if (bulk_opt && blocks == 16 && bytes >= (1u << 20)) blocks = 24;
   blocks = blocks < 1 ? 1 : blocks > 48 ? 48 : blocks;
   allreduce_bulk_kernel<kBf16><<<blocks, kThreads, 0, st>>>(ch, (const uint4*)in, (uint4*)out, bytes, chunk);
   CUDA_CHECK(cudaGetLastError());
