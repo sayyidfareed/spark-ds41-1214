@@ -36,6 +36,11 @@ The upstream LICENSE is unchanged and covers the changes too. The changes are li
 
 ## This fork (spark-ds41-1214)
 
+- `ds41f-4xgx10-switchless/engine/kernels/prefill_index_cert.{h,cu}`: Higham-certified exact sub-page
+  pruning algorithm for the MXFP4 prefill indexer credited to `knapcio/ds41-fast` (MIT License,
+  `include/ds41_csa2_prefill_prune.cuh`), adapted for Pico's transposed `fp4x128_byte` layout and exact
+  BF16-rounded score arithmetic with ascending-position tie-breaking.
+
 Fork of Picom-code/pico-dgx-ds4 (MIT, Patrick Moorhead) and blaesus/dsgx10 (MIT, Andy Shu), incorporating
 cherry-picked engine, vision, and frontend hardening from MiaAI-Lab/DeepSeek-V4.1-Flash-1214-4x-DGX-Sparks (MIT),
 plus spark-ds41-1214's DeepSeek-V4.1-Flash-1214 control-token span protection, scattered-shard vision packer,

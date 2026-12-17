@@ -46,6 +46,9 @@ KEEP_GIB=4          # sessions persisted across restarts
 ENABLE_GSAMPLE=0          # 1 = DSGB10_GSAMPLE=1 (coupled Gumbel-max sampler for non-greedy requests)
 ENABLE_COPY=0             # 1 = DSGB10_COPY=1 + --prediction (copy-drafts for predicted outputs / file edits)
 ENABLE_ENGRAM_PREFAULT=0  # 1 = --engram-prefault (pre-warm Engram page cache; ensure >=10 GiB headroom)
+INDEX_CERT_PRUNE=1        # 1 = DSGB10_INDEX_CERT_PRUNE=1 (bit-exact Higham-certified prefill indexer pruning >=32K ctx)
+AR_BULK_OPT=1             # 1 = DSGB10_AR_BULK_OPT=1 (24-block bulk allreduce for >=1 MiB payloads)
+L2_PERSIST=1              # 1 = DSGB10_L2_PERSIST=1 (CUDA L2 persisting access-policy window on residual stream x)
 
 # --- Optional Multimodal Vision Sidecar (images + video frames) ---
 ENABLE_VISION=1

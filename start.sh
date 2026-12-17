@@ -99,6 +99,17 @@ ENGINE_ARGS=(
   --setenv DSGB10_ORDINARY_IMAGE_TEXT_PREFIX=1
   --setenv DSGB10_ORDINARY_TRIM_PENDING_IMAGE=1
   --setenv DSGB10_ORDINARY_PRESERVE_PENDING_ON_SPILL=1
+  --setenv DSGB10_WIDE_SH=1
+  --setenv DSGB10_WIDE_AR=2
+  --setenv DSGB10_HEADG=2
+  --setenv DSGB10_GATE_SEP=1
+  --setenv DSGB10_DRAFT_MAX=7
+  --setenv DSGB10_DRAFT_DYN=5
+  --setenv DSGB10_PF_TUNE=hc,small,down
+  --setenv "DSGB10_L2PF=d:d0=50,da=40,db=60,dh=35/c2:plan=wqa+wqb+woa+wob+gate+sh13+sh2,u1=wob,u2=wob,u3=wob,u4=sh2,w1=110,w2=50,w3=20,w3i=40,w4=60"
+  --setenv "DSGB10_INDEX_CERT_PRUNE=${INDEX_CERT_PRUNE:-1}"
+  --setenv "DSGB10_AR_BULK_OPT=${AR_BULK_OPT:-1}"
+  --setenv "DSGB10_L2_PERSIST=${L2_PERSIST:-1}"
 )
 
 if [ "$TOPOLOGY" = "switch" ]; then

@@ -41,9 +41,11 @@ if [ "$SKIP_ENGINE" = 0 ]; then
     "$BUILD_ROOT/durable_cmd_test"
     g++ -O2 -std=c++20 -I"$SRC/engine" "$SRC/engine/server/tests/durable_image_index_test.cpp" -o "$BUILD_ROOT/durable_image_index_test"
     "$BUILD_ROOT/durable_image_index_test"
-    echo "==> Running prefill-interleave model checker (weave_model)"
-    cmake --build "$ENGINE_BUILD" -j "$JOBS" --target weave_model
+    echo "==> Running prefill-interleave model checker (weave_model) & cross-rank policy hash test"
+    cmake --build "$ENGINE_BUILD" -j "$JOBS" --target weave_model policy_hash_test
     "$ENGINE_BUILD/server/weave_model"
+    "$ENGINE_BUILD/server/policy_hash_test"
+    python3 "$SRC/engine/tools/test_kld_compare.py"
   fi
 fi
 
